@@ -27,9 +27,12 @@ from zarr.core.array import (
     FiltersLike,
     SerializerLike,
     ShardsLike,
-    _iter_metadata_keys,
+    _array_data_pairs,
+    _execute_copy,
+    _make_key_copier,
+    _node_metadata_pairs,
     _parse_deprecated_compressor,
-    _shards_initialized,
+    _resolve_write_order,
     create_array,
 )
 from zarr.core.attributes import Attributes
@@ -46,7 +49,6 @@ from zarr.core.common import (
     NodeType,
     ShapeLike,
     ZarrFormat,
-    concurrent_map,
     parse_shapelike,
 )
 from zarr.core.config import config
@@ -699,13 +701,16 @@ class AsyncGroup:
         path: str | None = None,
         overwrite: bool = False,
         use_consolidated_for_children: bool = True,
+        write_order: Literal["data_first", "metadata_first"] | None = None,
     ) -> AsyncGroup:
         """
         Copy this group and all its contents to a new store.
 
-        This performs a raw byte-level copy of all data, without decoding or
-        re-encoding array contents. Objects are transferred concurrently, governed by the
-        ``async.concurrency`` configuration value.
+        This performs a raw byte-level copy of all data, without decoding or re-encoding array
+        contents. Only the data keys an array's metadata defines that exist in the store are
+        copied, so foreign keys and unwritten (sparse) chunks are skipped. Objects are transferred
+        concurrently (governed by the ``async.concurrency`` config value) and streamed, so the full
+        set of keys is never held in memory at once.
 
         Parameters
         ----------
@@ -719,12 +724,21 @@ class AsyncGroup:
             Whether to use the consolidated metadata of child groups when iterating over the store contents.
             Note that this only affects groups loaded from the store. If the current Group already has
             consolidated metadata, it will always be used.
+        write_order : {"data_first", "metadata_first"}, optional
+            The order in which to write objects to the destination, controlling what a partially
+            completed (e.g. interrupted) copy looks like to a reader. ``"data_first"`` copies all
+            chunk/shard data first, then metadata, with the root group metadata (the hierarchy's
+            index, including any consolidated metadata) written dead last -- so an interrupted copy
+            never exposes an index that points at data which is not yet present. ``"metadata_first"``
+            writes metadata before data, so the hierarchy is browsable mid-copy with missing chunks
+            reading as ``fill_value``. If None (default), the ``copy.write_order`` config value is used.
 
         Returns
         -------
         AsyncGroup
             The new group in the target store.
         """
+        resolved_order = _resolve_write_order(write_order)
         target_store_path = await make_store_path(store, path=path or "")
 
         if overwrite:
@@ -732,53 +746,42 @@ class AsyncGroup:
         else:
             await ensure_no_existing_node(target_store_path, zarr_format=self.metadata.zarr_format)
 
-        src_store = self.store_path.store
         src_prefix = self.store_path.path + "/" if self.store_path.path else ""
-        dst_store = target_store_path.store
         dst_prefix = target_store_path.path + "/" if target_store_path.path else ""
+        copy_one = _make_key_copier(
+            self.store_path.store, target_store_path.store, default_buffer_prototype()
+        )
 
-        prototype = default_buffer_prototype()
-        concurrency = config.get("async.concurrency")
-
-        # Enumerate every (source, destination) key pair before copying. Discovering the keys
-        # (listing the source store) is cheap compared with transferring chunk/shard bytes, so we
-        # build the full work list first and then copy the payloads concurrently below.
-        copy_pairs: list[tuple[str, str]] = []
-
-        def _add_node_keys(node_prefix: str, relative_keys: Iterable[str]) -> None:
-            """Register a node's keys, which are relative to ``node_prefix`` within each node's path."""
-            for relative_key in relative_keys:
-                node_key = f"{node_prefix}{relative_key}" if node_prefix else relative_key
-                copy_pairs.append((f"{src_prefix}{node_key}", f"{dst_prefix}{node_key}"))
-
-        # The root group's metadata keys.
-        _add_node_keys("", _iter_metadata_keys(self.metadata))
-
-        # All children discovered via members(). Collect arrays separately so their stored data
-        # keys can be listed concurrently rather than one array at a time.
-        array_members: list[tuple[str, AsyncArray[Any]]] = []
+        # Single traversal of the hierarchy. We collect only the metadata key pairs (one small set
+        # per node) and references to the array nodes -- never the data keys -- so memory stays
+        # bounded by the number of nodes, not the number of chunks.
+        root_metadata_pairs = list(_node_metadata_pairs(self.metadata, src_prefix, dst_prefix))
+        child_metadata_pairs: list[tuple[str, str]] = []
+        array_nodes: list[tuple[AnyAsyncArray, str, str]] = []
         async for child_path, member in self.members(
             max_depth=None, use_consolidated_for_children=use_consolidated_for_children
         ):
-            _add_node_keys(f"{child_path}/", _iter_metadata_keys(member.metadata))
+            node_src = f"{src_prefix}{child_path}/"
+            node_dst = f"{dst_prefix}{child_path}/"
+            child_metadata_pairs.extend(_node_metadata_pairs(member.metadata, node_src, node_dst))
             if isinstance(member, AsyncArray):
-                array_members.append((child_path, member))
+                array_nodes.append((member, node_src, node_dst))
 
-        # Copy only the data keys that each array's metadata defines and that exist in the store.
-        # This skips both foreign keys under the array prefix and unwritten (sparse) chunks.
-        initialized_keys = await concurrent_map(
-            [(member,) for _, member in array_members], _shards_initialized, concurrency
+        async def data_pairs() -> AsyncIterator[tuple[str, str]]:
+            # Each array's data keys are materialized one array at a time, so iterating the whole
+            # hierarchy's chunks never holds more than a single array's key set.
+            for array, node_src, node_dst in array_nodes:
+                async for pair in _array_data_pairs(array, node_src, node_dst):
+                    yield pair
+
+        await _execute_copy(
+            write_order=resolved_order,
+            copy_one=copy_one,
+            limit=config.get("async.concurrency"),
+            data_pairs=data_pairs,
+            child_metadata_pairs=child_metadata_pairs,
+            root_metadata_pairs=root_metadata_pairs,
         )
-        for (child_path, _), data_keys in zip(array_members, initialized_keys, strict=True):
-            _add_node_keys(f"{child_path}/", data_keys)
-
-        async def _copy_key(src_key: str, dst_key: str) -> None:
-            """Copy a single key from source to destination store."""
-            data = await src_store.get(src_key, prototype=prototype)
-            if data is not None:
-                await dst_store.set(dst_key, data)
-
-        await concurrent_map(copy_pairs, _copy_key, concurrency)
 
         return await type(self).open(target_store_path, zarr_format=self.metadata.zarr_format)
 
@@ -1905,6 +1908,7 @@ class Group(SyncMixin):
         path: str | None = None,
         overwrite: bool = False,
         use_consolidated_for_children: bool = True,
+        write_order: Literal["data_first", "metadata_first"] | None = None,
     ) -> Group:
         """
         Copy this group and all its contents to a new store.
@@ -1921,6 +1925,12 @@ class Group(SyncMixin):
             Whether to use the consolidated metadata of child groups when iterating over the store contents.
             Note that this only affects groups loaded from the store. If the current Group already has
             consolidated metadata, it will always be used.
+        write_order : {"data_first", "metadata_first"}, optional
+            The order in which to write objects to the destination. ``"data_first"`` (the default
+            behaviour when None, via the ``copy.write_order`` config value) copies all data first,
+            then metadata, with the root group metadata written dead last, so an interrupted copy
+            never exposes an index pointing at absent data. ``"metadata_first"`` writes metadata
+            first, so the hierarchy is browsable mid-copy with missing chunks reading as ``fill_value``.
 
         Returns
         -------
@@ -1934,6 +1944,7 @@ class Group(SyncMixin):
                     path=path,
                     overwrite=overwrite,
                     use_consolidated_for_children=use_consolidated_for_children,
+                    write_order=write_order,
                 )
             )
         )

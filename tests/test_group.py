@@ -540,6 +540,80 @@ def test_copy_to_skips_unwritten_chunks(zarr_format: ZarrFormat) -> None:
     assert set(sync(_collect_aiterator(dst_store.list()))) == src_keys
 
 
+class _RecordingMemoryStore(MemoryStore):
+    """A MemoryStore that records the order in which keys are written via ``set``."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.set_order: list[str] = []
+
+    async def set(self, key: str, value: Any, byte_range: Any = None) -> None:
+        await super().set(key, value, byte_range)
+        self.set_order.append(key)
+
+
+def _is_metadata_key(key: str) -> bool:
+    return key.rsplit("/", 1)[-1] in ("zarr.json", ".zarray", ".zgroup", ".zattrs", ".zmetadata")
+
+
+def _make_copy_source(zarr_format: ZarrFormat) -> Group:
+    src_store = MemoryStore()
+    src = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    arr = src.create_array("dataset", shape=(20,), chunks=(5,), dtype="int64")
+    arr[:] = np.arange(20)
+    return src
+
+
+def test_copy_to_data_first_writes_data_then_metadata(zarr_format: ZarrFormat) -> None:
+    """data_first: every data object is written before any metadata, and root metadata is last."""
+    src = _make_copy_source(zarr_format)
+    dst_store = _RecordingMemoryStore()
+    src.copy_to(dst_store, overwrite=True, write_order="data_first")
+
+    order = dst_store.set_order
+    data_idx = [i for i, k in enumerate(order) if not _is_metadata_key(k)]
+    meta_idx = [i for i, k in enumerate(order) if _is_metadata_key(k)]
+    assert data_idx
+    assert meta_idx
+    # All data precedes all metadata.
+    assert max(data_idx) < min(meta_idx)
+    # The root group's metadata document (the hierarchy index) is written dead last.
+    assert _is_metadata_key(order[-1])
+    assert "/" not in order[-1]
+
+
+def test_copy_to_metadata_first_writes_metadata_then_data(zarr_format: ZarrFormat) -> None:
+    """metadata_first: all metadata is written before any data object."""
+    src = _make_copy_source(zarr_format)
+    dst_store = _RecordingMemoryStore()
+    src.copy_to(dst_store, overwrite=True, write_order="metadata_first")
+
+    order = dst_store.set_order
+    data_idx = [i for i, k in enumerate(order) if not _is_metadata_key(k)]
+    meta_idx = [i for i, k in enumerate(order) if _is_metadata_key(k)]
+    assert data_idx
+    assert meta_idx
+    assert max(meta_idx) < min(data_idx)
+
+
+def test_copy_to_default_write_order_follows_config(zarr_format: ZarrFormat) -> None:
+    """With no write_order argument, copy_to honors the copy.write_order config value."""
+    src = _make_copy_source(zarr_format)
+    dst_store = _RecordingMemoryStore()
+    with zarr_config.set({"copy.write_order": "metadata_first"}):
+        src.copy_to(dst_store, overwrite=True)
+    order = dst_store.set_order
+    data_idx = [i for i, k in enumerate(order) if not _is_metadata_key(k)]
+    meta_idx = [i for i, k in enumerate(order) if _is_metadata_key(k)]
+    assert max(meta_idx) < min(data_idx)
+
+
+def test_copy_to_invalid_write_order_raises(zarr_format: ZarrFormat) -> None:
+    src = zarr.open_group(MemoryStore(), mode="w", zarr_format=zarr_format)
+    with pytest.raises(ValueError, match="write_order"):
+        src.copy_to(MemoryStore(), overwrite=True, write_order="sideways")  # type: ignore[arg-type]
+
+
 def test_group(store: Store, zarr_format: ZarrFormat) -> None:
     """
     Test basic Group routines.

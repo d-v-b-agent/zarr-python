@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import math
 import warnings
-from asyncio import gather
-from collections.abc import Iterable, Mapping, Sequence
+from asyncio import FIRST_COMPLETED, Task, ensure_future, gather, wait
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import starmap
 from logging import getLogger
@@ -1796,6 +1796,68 @@ class AsyncArray[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
             _count_chunks_initialized=count_chunks_initialized,
         )
 
+    async def copy_to(
+        self,
+        store: StoreLike,
+        *,
+        path: str | None = None,
+        overwrite: bool = False,
+        write_order: Literal["data_first", "metadata_first"] | None = None,
+    ) -> AnyAsyncArray:
+        """
+        Copy this array to a new store.
+
+        This performs a raw byte-level copy of the array's metadata and stored chunks/shards,
+        without decoding or re-encoding the data. Only the data keys defined by the array's
+        metadata that actually exist in the store are copied, so foreign keys under the array's
+        prefix and unwritten (sparse) chunks are skipped. Objects are transferred concurrently,
+        governed by the ``async.concurrency`` configuration value.
+
+        Parameters
+        ----------
+        store : StoreLike
+            The store to copy to.
+        path : str, optional
+            Array path within the destination store.
+        overwrite : bool, optional
+            If True, overwrite any existing data in the target store. Default is False.
+        write_order : {"data_first", "metadata_first"}, optional
+            The order in which to write objects to the destination, controlling what a partially
+            completed (e.g. interrupted) copy looks like to a reader. ``"data_first"`` writes the
+            chunk/shard data before the array metadata, so the array only becomes openable once its
+            data is present. ``"metadata_first"`` writes the metadata before the data, so the array
+            is openable while the copy is in progress (missing chunks read as ``fill_value``). If
+            None (default), the ``copy.write_order`` configuration value is used.
+
+        Returns
+        -------
+        AsyncArray
+            The new array in the target store.
+        """
+        resolved_order = _resolve_write_order(write_order)
+        target_store_path = await make_store_path(store, path=path or "")
+
+        if overwrite:
+            await target_store_path.store.delete_dir(target_store_path.path)
+        else:
+            await ensure_no_existing_node(target_store_path, zarr_format=self.metadata.zarr_format)
+
+        src_prefix = self.store_path.path + "/" if self.store_path.path else ""
+        dst_prefix = target_store_path.path + "/" if target_store_path.path else ""
+        copy_one = _make_key_copier(
+            self.store_path.store, target_store_path.store, default_buffer_prototype()
+        )
+
+        await _execute_copy(
+            write_order=resolved_order,
+            copy_one=copy_one,
+            limit=zarr_config.get("async.concurrency"),
+            data_pairs=lambda: _array_data_pairs(self, src_prefix, dst_prefix),
+            child_metadata_pairs=[],
+            root_metadata_pairs=list(_node_metadata_pairs(self.metadata, src_prefix, dst_prefix)),
+        )
+        return await type(self).open(target_store_path, zarr_format=self.metadata.zarr_format)
+
 
 # TODO: Array can be a frozen data class again once property setters (e.g. shape) are removed
 @dataclass(frozen=False)
@@ -1943,6 +2005,50 @@ class Array[T_ArrayMetadata: (ArrayV2Metadata, ArrayV3Metadata)]:
         """
         async_array = sync(AsyncArray.open(store))
         return cls(async_array)
+
+    def copy_to(
+        self,
+        store: StoreLike,
+        *,
+        path: str | None = None,
+        overwrite: bool = False,
+        write_order: Literal["data_first", "metadata_first"] | None = None,
+    ) -> Array[T_ArrayMetadata]:
+        """
+        Copy this array to a new store.
+
+        This performs a raw byte-level copy of the array's metadata and stored chunks/shards,
+        without decoding or re-encoding the data. Only the data keys defined by the array's
+        metadata that actually exist in the store are copied, so foreign keys under the array's
+        prefix and unwritten (sparse) chunks are skipped.
+
+        Parameters
+        ----------
+        store : StoreLike
+            The store to copy to.
+        path : str, optional
+            Array path within the destination store.
+        overwrite : bool, optional
+            If True, overwrite any existing data in the target store. Default is False.
+        write_order : {"data_first", "metadata_first"}, optional
+            The order in which to write objects to the destination. ``"data_first"`` (the default
+            behaviour when None, via the ``copy.write_order`` config value) writes chunk/shard data
+            before the array metadata, so the array only becomes openable once its data is present.
+            ``"metadata_first"`` writes the metadata first, so the array is openable mid-copy with
+            missing chunks reading as ``fill_value``.
+
+        Returns
+        -------
+        Array
+            The new array in the target store.
+        """
+        return type(self)(
+            sync(
+                self._async_array.copy_to(
+                    store=store, path=path, overwrite=overwrite, write_order=write_order
+                )
+            )
+        )
 
     @property
     def store(self) -> Store:
@@ -5229,6 +5335,121 @@ def _iter_metadata_keys(
     else:
         yield ZARRAY_JSON
         yield ZATTRS_JSON
+
+
+def _resolve_write_order(
+    write_order: Literal["data_first", "metadata_first"] | None,
+) -> Literal["data_first", "metadata_first"]:
+    """Resolve the copy write-order, falling back to the ``copy.write_order`` config value."""
+    order = write_order if write_order is not None else zarr_config.get("copy.write_order")
+    if order not in ("data_first", "metadata_first"):
+        raise ValueError(
+            f"Invalid write_order {order!r}; expected 'data_first' or 'metadata_first'."
+        )
+    return cast("Literal['data_first', 'metadata_first']", order)
+
+
+def _make_key_copier(
+    src_store: Store, dst_store: Store, prototype: BufferPrototype
+) -> Callable[[str, str], Awaitable[None]]:
+    """Build a coroutine that copies the bytes at one key from ``src_store`` to ``dst_store``."""
+
+    async def copy_one(src_key: str, dst_key: str) -> None:
+        data = await src_store.get(src_key, prototype=prototype)
+        if data is not None:
+            await dst_store.set(dst_key, data)
+
+    return copy_one
+
+
+def _node_metadata_pairs(
+    metadata: ArrayV2Metadata | ArrayV3Metadata | GroupMetadata,
+    src_node_prefix: str,
+    dst_node_prefix: str,
+) -> Iterator[tuple[str, str]]:
+    """Yield ``(source_key, destination_key)`` pairs for a node's metadata documents."""
+    for relative_key in _iter_metadata_keys(metadata):
+        yield (f"{src_node_prefix}{relative_key}", f"{dst_node_prefix}{relative_key}")
+
+
+async def _array_data_pairs(
+    array: AnyAsyncArray, src_node_prefix: str, dst_node_prefix: str
+) -> AsyncIterator[tuple[str, str]]:
+    """
+    Yield ``(source_key, destination_key)`` pairs for an array's stored chunks/shards.
+
+    Only the data keys the array's metadata defines that actually exist in the store are produced
+    (foreign keys and unwritten chunks are skipped). The keys for a single array are materialized
+    one array at a time, so iterating many arrays through this never holds the whole hierarchy.
+    """
+    for relative_key in await _shards_initialized(array):
+        yield (f"{src_node_prefix}{relative_key}", f"{dst_node_prefix}{relative_key}")
+
+
+async def _aiter_pairs(pairs: Iterable[tuple[str, str]]) -> AsyncIterator[tuple[str, str]]:
+    """Adapt a synchronous iterable of key pairs to an async iterator."""
+    for pair in pairs:
+        yield pair
+
+
+async def _copy_keys(
+    pairs: AsyncIterator[tuple[str, str]],
+    copy_one: Callable[[str, str], Awaitable[None]],
+    limit: int,
+) -> None:
+    """
+    Copy ``(source_key, destination_key)`` pairs with at most ``limit`` transfers in flight.
+
+    Pairs are consumed lazily and at most ``limit`` copy tasks exist at any moment, so neither the
+    full key set nor one task per key is ever resident. This bounds memory when copying hierarchies
+    with very large numbers of objects, unlike materializing every key up front.
+    """
+    pending: set[Task[None]] = set()
+    try:
+        async for src_key, dst_key in pairs:
+            if len(pending) >= limit:
+                done, pending = await wait(pending, return_when=FIRST_COMPLETED)
+                for task in done:
+                    task.result()  # propagate any exception
+            pending.add(ensure_future(copy_one(src_key, dst_key)))
+        while pending:
+            done, pending = await wait(pending, return_when=FIRST_COMPLETED)
+            for task in done:
+                task.result()
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await gather(*pending, return_exceptions=True)
+
+
+async def _execute_copy(
+    *,
+    write_order: Literal["data_first", "metadata_first"],
+    copy_one: Callable[[str, str], Awaitable[None]],
+    limit: int,
+    data_pairs: Callable[[], AsyncIterator[tuple[str, str]]],
+    child_metadata_pairs: list[tuple[str, str]],
+    root_metadata_pairs: list[tuple[str, str]],
+) -> None:
+    """
+    Run a node/hierarchy copy in two ordered phases.
+
+    For ``"data_first"`` all chunk/shard data is copied, then descendant metadata, then the root
+    node's metadata last of all -- so an interrupted copy never exposes an index (group metadata,
+    including consolidated metadata) that points at data which is not yet present. For
+    ``"metadata_first"`` the metadata is written before the data.
+    """
+    if write_order == "data_first":
+        await _copy_keys(data_pairs(), copy_one, limit)
+        await _copy_keys(_aiter_pairs(child_metadata_pairs), copy_one, limit)
+        # The root metadata is the hierarchy's index; write it dead last.
+        await _copy_keys(_aiter_pairs(root_metadata_pairs), copy_one, limit)
+    else:
+        await _copy_keys(
+            _aiter_pairs([*child_metadata_pairs, *root_metadata_pairs]), copy_one, limit
+        )
+        await _copy_keys(data_pairs(), copy_one, limit)
 
 
 def _iter_shard_regions(

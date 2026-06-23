@@ -134,10 +134,23 @@ print(root.tree())
 !!! note
     [`zarr.Group.tree`][] requires the optional [rich](https://rich.readthedocs.io/en/stable/) dependency. It can be installed with the `[tree]` extra.
 
-You can copy a Group including consolidated metadata to a new destination store
-(type of store can differ from the source store) using the `copy_to` method:
+You can copy a Group (including consolidated metadata) to a new destination store
+(the type of store can differ from the source store) using the `copy_to` method:
 
 ```python exec="true" session="groups" source="above" result="ansi"
 destination_store = zarr.storage.MemoryStore()
 new_group = root.copy_to(destination_store, overwrite=True)
 ```
+
+This is a raw byte-level copy of the metadata documents and stored chunks/shards:
+the chunk bytes are transferred as-is, without being decoded and re-encoded.
+[`zarr.Array.copy_to`][] is available too, for copying a single array.
+
+The `write_order` argument controls what a partially completed (e.g. interrupted)
+copy looks like to a reader. With the default `"data_first"`, all chunk data is
+written before the metadata, and the root group's metadata (the hierarchy's index)
+is written last, so an interrupted copy never exposes an index that points at data
+which is not yet present. With `"metadata_first"`, the metadata is written first, so
+the hierarchy is browsable while the copy is in progress (chunks that have not been
+copied yet read as the array's fill value). The default can be set globally with the
+`copy.write_order` [runtime configuration](config.md) value.
