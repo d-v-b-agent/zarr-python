@@ -24,6 +24,7 @@ from zarr.core.common import (
     DimensionNamesLike,
     NamedConfig,
     NamedRequiredConfig,
+    ceildiv,
     compress_rle,
     expand_rle,
     parse_named_configuration,
@@ -556,6 +557,37 @@ class ArrayV3Metadata(Metadata):
     @property
     def ndim(self) -> int:
         return len(self.shape)
+
+    @property
+    def _stored_object_grid_shape(self) -> tuple[int, ...]:
+        """
+        The number of stored objects (chunks, or shards when sharding) along each dimension.
+
+        This is the top-level chunk grid described by ``chunk_grid``: for a sharded array each
+        top-level chunk is stored as one shard, so this counts shards, matching the keys produced
+        by ``chunk_key_encoding.encode_chunk_key``.
+        """
+        grid = self.chunk_grid
+        if isinstance(grid, RegularChunkGridMetadata):
+            return tuple(ceildiv(s, c) for s, c in zip(self.shape, grid.chunk_shape, strict=True))
+        return tuple(
+            len(chunk_sizes) if isinstance(chunk_sizes, tuple) else ceildiv(extent, chunk_sizes)
+            for extent, chunk_sizes in zip(self.shape, grid.chunk_shapes, strict=True)
+        )
+
+    def is_chunk_key(self, key: str) -> bool:
+        """
+        Return whether ``key`` (relative to the array's path) is a valid storage key for one of
+        this array's stored chunks/shards.
+
+        A key is valid when it is a well-formed, canonical, in-bounds chunk key per this array's
+        chunk key encoding and grid (see
+        [`ChunkKeyEncoding.is_chunk_key`][zarr.core.chunk_key_encodings.ChunkKeyEncoding.is_chunk_key]).
+        Metadata documents and foreign keys that share the array's prefix return False. This is
+        O(1) in the number of chunks, so store keys can be classified by listing rather than by
+        enumerating the chunk grid.
+        """
+        return self.chunk_key_encoding.is_chunk_key(key, grid_shape=self._stored_object_grid_shape)
 
     @property
     def dtype(self) -> ZDType[TBaseDType, TBaseScalar]:

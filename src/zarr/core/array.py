@@ -5379,11 +5379,30 @@ async def _array_data_pairs(
     Yield ``(source_key, destination_key)`` pairs for an array's stored chunks/shards.
 
     Only the data keys the array's metadata defines that actually exist in the store are produced
-    (foreign keys and unwritten chunks are skipped). The keys for a single array are materialized
-    one array at a time, so iterating many arrays through this never holds the whole hierarchy.
+    (foreign keys and unwritten chunks are skipped).
+
+    When the array's chunk key encoding can decode keys (the built-in encodings can), the source
+    store is *streamed*: keys are listed lazily and each is recognized in O(1) via
+    ``metadata.is_chunk_key``, so the chunk grid is never materialized. This keeps memory bounded
+    when copying arrays with arbitrarily many chunks. Custom encodings that cannot decode keys fall
+    back to enumerating the grid via [`_shards_initialized`][zarr.core.array._shards_initialized].
     """
-    for relative_key in await _shards_initialized(array):
-        yield (f"{src_node_prefix}{relative_key}", f"{dst_node_prefix}{relative_key}")
+    metadata = array.metadata
+    if metadata.chunk_key_encoding.supports_decode():
+        store = array.store_path.store
+        array_path = array.store_path.path
+        child_prefix = f"{array_path}/" if array_path else ""
+        async for stored_key in store.list_prefix(array_path):
+            # list_prefix matches on string prefix, so guard against sibling nodes whose path
+            # starts with this array's path (e.g. "foo" vs "foobar").
+            if child_prefix and not stored_key.startswith(child_prefix):
+                continue
+            relative_key = stored_key[len(child_prefix) :]
+            if metadata.is_chunk_key(relative_key):
+                yield (f"{src_node_prefix}{relative_key}", f"{dst_node_prefix}{relative_key}")
+    else:
+        for relative_key in await _shards_initialized(array):
+            yield (f"{src_node_prefix}{relative_key}", f"{dst_node_prefix}{relative_key}")
 
 
 async def _aiter_pairs(pairs: Iterable[tuple[str, str]]) -> AsyncIterator[tuple[str, str]]:

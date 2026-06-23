@@ -614,6 +614,47 @@ def test_copy_to_invalid_write_order_raises(zarr_format: ZarrFormat) -> None:
         src.copy_to(MemoryStore(), overwrite=True, write_order="sideways")  # type: ignore[arg-type]
 
 
+def test_copy_to_streams_array_with_huge_grid(zarr_format: ZarrFormat) -> None:
+    """
+    copy_to streams stored keys rather than enumerating the chunk grid.
+
+    We build a sparse array whose chunk grid is astronomically large (~1e12 chunks) by writing a
+    small array and then rewriting its stored metadata to claim a huge shape -- the situation that
+    arises when opening an array written by another implementation. ``create_array`` itself does
+    work proportional to the chunk count, so the array is constructed via metadata surgery. Any
+    copy that materialized the chunk grid would hang here; only a streaming copy (list stored keys
+    + O(1) recognition) can reproduce exactly the keys that exist.
+    """
+    huge = 1_000_000_000_000
+    src_store = MemoryStore()
+    src = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    arr = src.create_array("dataset", shape=(4,), chunks=(1,), dtype="int64")
+    arr[0] = 10
+    arr[3] = 13  # chunk index 3 stays in-bounds after the shape grows
+
+    # Rewrite the stored metadata to claim a huge shape, leaving the two chunks in place.
+    proto = default_buffer_prototype()
+    meta_key = "dataset/zarr.json" if zarr_format == 3 else "dataset/.zarray"
+    raw = sync(src_store.get(meta_key, prototype=proto))
+    assert raw is not None
+    doc = json.loads(raw.to_bytes())
+    doc["shape"] = [huge]
+    sync(src_store.set(meta_key, proto.buffer.from_bytes(json.dumps(doc).encode())))
+
+    reopened = zarr.open_group(src_store)
+    src_keys = set(sync(_collect_aiterator(src_store.list())))
+
+    dst_store = MemoryStore()
+    reopened.copy_to(dst_store, overwrite=True)
+
+    # A faithful copy reproduces exactly the keys that exist in the source.
+    assert set(sync(_collect_aiterator(dst_store.list()))) == src_keys
+    copied = zarr.open_group(dst_store)["dataset"]
+    assert isinstance(copied, Array)
+    assert copied.shape == (huge,)
+    assert copied[3] == 13
+
+
 def test_group(store: Store, zarr_format: ZarrFormat) -> None:
     """
     Test basic Group routines.
