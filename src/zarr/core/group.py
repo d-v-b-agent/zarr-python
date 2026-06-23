@@ -46,6 +46,7 @@ from zarr.core.common import (
     NodeType,
     ShapeLike,
     ZarrFormat,
+    concurrent_map,
     parse_shapelike,
 )
 from zarr.core.config import config
@@ -466,7 +467,6 @@ class AsyncGroup:
         store: StoreLike,
         *,
         attributes: dict[str, Any] | None = None,
-        consolidated_metadata: ConsolidatedMetadata | None = None,
         overwrite: bool = False,
         zarr_format: ZarrFormat = 3,
     ) -> AsyncGroup:
@@ -481,11 +481,7 @@ class AsyncGroup:
             await ensure_no_existing_node(store_path, zarr_format=zarr_format)
         attributes = attributes or {}
         group = cls(
-            metadata=GroupMetadata(
-                attributes=attributes,
-                consolidated_metadata=consolidated_metadata,
-                zarr_format=zarr_format,
-            ),
+            metadata=GroupMetadata(attributes=attributes, zarr_format=zarr_format),
             store_path=store_path,
         )
         await group._save_metadata(ensure_parents=True)
@@ -708,7 +704,8 @@ class AsyncGroup:
         Copy this group and all its contents to a new store.
 
         This performs a raw byte-level copy of all data, without decoding or
-        re-encoding array contents.
+        re-encoding array contents. Objects are transferred concurrently, governed by the
+        ``async.concurrency`` configuration value.
 
         Parameters
         ----------
@@ -731,10 +728,7 @@ class AsyncGroup:
         target_store_path = await make_store_path(store, path=path or "")
 
         if overwrite:
-            dst_store = target_store_path.store
-            dst_prefix = target_store_path.path + "/" if target_store_path.path else ""
-            async for key in dst_store.list_prefix(dst_prefix):
-                await dst_store.delete(key)
+            await target_store_path.store.delete_dir(target_store_path.path)
         else:
             await ensure_no_existing_node(target_store_path, zarr_format=self.metadata.zarr_format)
 
@@ -744,6 +738,39 @@ class AsyncGroup:
         dst_prefix = target_store_path.path + "/" if target_store_path.path else ""
 
         prototype = default_buffer_prototype()
+        concurrency = config.get("async.concurrency")
+
+        # Enumerate every (source, destination) key pair before copying. Discovering the keys
+        # (listing the source store) is cheap compared with transferring chunk/shard bytes, so we
+        # build the full work list first and then copy the payloads concurrently below.
+        copy_pairs: list[tuple[str, str]] = []
+
+        def _add_node_keys(node_prefix: str, relative_keys: Iterable[str]) -> None:
+            """Register a node's keys, which are relative to ``node_prefix`` within each node's path."""
+            for relative_key in relative_keys:
+                node_key = f"{node_prefix}{relative_key}" if node_prefix else relative_key
+                copy_pairs.append((f"{src_prefix}{node_key}", f"{dst_prefix}{node_key}"))
+
+        # The root group's metadata keys.
+        _add_node_keys("", _iter_metadata_keys(self.metadata))
+
+        # All children discovered via members(). Collect arrays separately so their stored data
+        # keys can be listed concurrently rather than one array at a time.
+        array_members: list[tuple[str, AsyncArray[Any]]] = []
+        async for child_path, member in self.members(
+            max_depth=None, use_consolidated_for_children=use_consolidated_for_children
+        ):
+            _add_node_keys(f"{child_path}/", _iter_metadata_keys(member.metadata))
+            if isinstance(member, AsyncArray):
+                array_members.append((child_path, member))
+
+        # Copy only the data keys that each array's metadata defines and that exist in the store.
+        # This skips both foreign keys under the array prefix and unwritten (sparse) chunks.
+        initialized_keys = await concurrent_map(
+            [(member,) for _, member in array_members], _shards_initialized, concurrency
+        )
+        for (child_path, _), data_keys in zip(array_members, initialized_keys, strict=True):
+            _add_node_keys(f"{child_path}/", data_keys)
 
         async def _copy_key(src_key: str, dst_key: str) -> None:
             """Copy a single key from source to destination store."""
@@ -751,25 +778,7 @@ class AsyncGroup:
             if data is not None:
                 await dst_store.set(dst_key, data)
 
-        async def _copy_node(node_prefix: str, relative_keys: Iterable[str]) -> None:
-            """Copy a node's keys, which are relative to ``node_prefix`` within each node's path."""
-            for relative_key in relative_keys:
-                node_key = f"{node_prefix}{relative_key}" if node_prefix else relative_key
-                await _copy_key(f"{src_prefix}{node_key}", f"{dst_prefix}{node_key}")
-
-        # Copy the root group's metadata keys.
-        await _copy_node("", _iter_metadata_keys(self.metadata))
-
-        # Copy all children discovered via members().
-        async for child_path, member in self.members(
-            max_depth=None, use_consolidated_for_children=use_consolidated_for_children
-        ):
-            node_prefix = f"{child_path}/"
-            await _copy_node(node_prefix, _iter_metadata_keys(member.metadata))
-            if isinstance(member, AsyncArray):
-                # Copy only the data keys that the array's metadata defines and that exist in the
-                # store. This skips both foreign keys under the array prefix and unwritten chunks.
-                await _copy_node(node_prefix, await _shards_initialized(member))
+        await concurrent_map(copy_pairs, _copy_key, concurrency)
 
         return await type(self).open(target_store_path, zarr_format=self.metadata.zarr_format)
 
@@ -1021,7 +1030,6 @@ class AsyncGroup:
         *,
         overwrite: bool = False,
         attributes: dict[str, Any] | None = None,
-        consolidated_metadata: ConsolidatedMetadata | None = None,
     ) -> AsyncGroup:
         """Create a sub-group.
 
@@ -1033,9 +1041,6 @@ class AsyncGroup:
             If True, do not raise an error if the group already exists.
         attributes : dict, optional
             Group attributes.
-        consolidated_metadata : ConsolidatedMetadata, optional
-            Consolidated Zarr metadata mapping that represents the entire hierarchy's
-            group and array metadata collected into a single dictionary.
 
         Returns
         -------
@@ -1045,7 +1050,6 @@ class AsyncGroup:
         return await type(self).from_store(
             self.store_path / name,
             attributes=attributes,
-            consolidated_metadata=consolidated_metadata,
             overwrite=overwrite,
             zarr_format=self.metadata.zarr_format,
         )
@@ -1830,7 +1834,6 @@ class Group(SyncMixin):
         store: StoreLike,
         *,
         attributes: dict[str, Any] | None = None,
-        consolidated_metadata: ConsolidatedMetadata | None = None,
         zarr_format: ZarrFormat = 3,
         overwrite: bool = False,
     ) -> Group:
@@ -1844,8 +1847,6 @@ class Group(SyncMixin):
             for a description of all valid StoreLike values.
         attributes : dict, optional
             A dictionary of JSON-serializable values with user-defined attributes.
-        consolidated_metadata : ConsolidatedMetadata, optional
-            Consolidated Metadata for this Group. This should contain metadata of child nodes below this group.
         zarr_format : {2, 3}, optional
             Zarr storage format version.
         overwrite : bool, optional
@@ -1865,7 +1866,6 @@ class Group(SyncMixin):
             AsyncGroup.from_store(
                 store,
                 attributes=attributes,
-                consolidated_metadata=consolidated_metadata,
                 overwrite=overwrite,
                 zarr_format=zarr_format,
             ),
@@ -2465,7 +2465,6 @@ class Group(SyncMixin):
         name: str,
         overwrite: bool = False,
         attributes: dict[str, Any] | None = None,
-        consolidated_metadata: ConsolidatedMetadata | None = None,
     ) -> Group:
         """Create a sub-group.
 
@@ -2477,9 +2476,6 @@ class Group(SyncMixin):
             If True, do not raise an error if the group already exists.
         attributes : dict, optional
             Group attributes.
-        consolidated_metadata : ConsolidatedMetadata, optional
-            Consolidated Zarr metadata mapping that represents the entire hierarchy's
-            group and array metadata collected into a single dictionary.
 
         Returns
         -------
@@ -2499,7 +2495,6 @@ class Group(SyncMixin):
                     name,
                     overwrite=overwrite,
                     attributes=attributes,
-                    consolidated_metadata=consolidated_metadata,
                 )
             )
         )
