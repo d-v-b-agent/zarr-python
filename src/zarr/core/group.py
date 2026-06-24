@@ -27,7 +27,12 @@ from zarr.core.array import (
     FiltersLike,
     SerializerLike,
     ShardsLike,
+    _array_data_pairs,
+    _execute_copy,
+    _make_key_copier,
+    _node_metadata_pairs,
     _parse_deprecated_compressor,
+    _resolve_write_order,
     create_array,
 )
 from zarr.core.attributes import Attributes
@@ -688,6 +693,97 @@ class AsyncGroup:
             metadata=GroupMetadata.from_dict(data),
             store_path=store_path,
         )
+
+    async def copy_to(
+        self,
+        store: StoreLike,
+        *,
+        path: str | None = None,
+        overwrite: bool = False,
+        use_consolidated_for_children: bool = True,
+        write_order: Literal["data_first", "metadata_first"] | None = None,
+    ) -> AsyncGroup:
+        """
+        Copy this group and all its contents to a new store.
+
+        This performs a raw byte-level copy of all data, without decoding or re-encoding array
+        contents. Only the data keys an array's metadata defines that exist in the store are
+        copied, so foreign keys and unwritten (sparse) chunks are skipped. Objects are transferred
+        concurrently (governed by the ``async.concurrency`` config value) and streamed, so the full
+        set of keys is never held in memory at once.
+
+        Parameters
+        ----------
+        store : StoreLike
+            The store to copy to.
+        path : str, optional
+            Group path within the destination store.
+        overwrite : bool, optional
+            If True, overwrite any existing data in the target store. Default is False.
+        use_consolidated_for_children : bool, default True
+            Whether to use the consolidated metadata of child groups when iterating over the store contents.
+            Note that this only affects groups loaded from the store. If the current Group already has
+            consolidated metadata, it will always be used.
+        write_order : {"data_first", "metadata_first"}, optional
+            The order in which to write objects to the destination, controlling what a partially
+            completed (e.g. interrupted) copy looks like to a reader. ``"data_first"`` copies all
+            chunk/shard data first, then metadata, with the root group metadata (the hierarchy's
+            index, including any consolidated metadata) written dead last -- so an interrupted copy
+            never exposes an index that points at data which is not yet present. ``"metadata_first"``
+            writes metadata before data, so the hierarchy is browsable mid-copy with missing chunks
+            reading as ``fill_value``. If None (default), the ``copy.write_order`` config value is used.
+
+        Returns
+        -------
+        AsyncGroup
+            The new group in the target store.
+        """
+        resolved_order = _resolve_write_order(write_order)
+        target_store_path = await make_store_path(store, path=path or "")
+
+        if overwrite:
+            await target_store_path.store.delete_dir(target_store_path.path)
+        else:
+            await ensure_no_existing_node(target_store_path, zarr_format=self.metadata.zarr_format)
+
+        src_prefix = self.store_path.path + "/" if self.store_path.path else ""
+        dst_prefix = target_store_path.path + "/" if target_store_path.path else ""
+        copy_one = _make_key_copier(
+            self.store_path.store, target_store_path.store, default_buffer_prototype()
+        )
+
+        # Single traversal of the hierarchy. We collect only the metadata key pairs (one small set
+        # per node) and references to the array nodes -- never the data keys -- so memory stays
+        # bounded by the number of nodes, not the number of chunks.
+        root_metadata_pairs = list(_node_metadata_pairs(self.metadata, src_prefix, dst_prefix))
+        child_metadata_pairs: list[tuple[str, str]] = []
+        array_nodes: list[tuple[AnyAsyncArray, str, str]] = []
+        async for child_path, member in self.members(
+            max_depth=None, use_consolidated_for_children=use_consolidated_for_children
+        ):
+            node_src = f"{src_prefix}{child_path}/"
+            node_dst = f"{dst_prefix}{child_path}/"
+            child_metadata_pairs.extend(_node_metadata_pairs(member.metadata, node_src, node_dst))
+            if isinstance(member, AsyncArray):
+                array_nodes.append((member, node_src, node_dst))
+
+        async def data_pairs() -> AsyncIterator[tuple[str, str]]:
+            # Each array's data keys are materialized one array at a time, so iterating the whole
+            # hierarchy's chunks never holds more than a single array's key set.
+            for array, node_src, node_dst in array_nodes:
+                async for pair in _array_data_pairs(array, node_src, node_dst):
+                    yield pair
+
+        await _execute_copy(
+            write_order=resolved_order,
+            copy_one=copy_one,
+            limit=config.get("async.concurrency"),
+            data_pairs=data_pairs,
+            child_metadata_pairs=child_metadata_pairs,
+            root_metadata_pairs=root_metadata_pairs,
+        )
+
+        return await type(self).open(target_store_path, zarr_format=self.metadata.zarr_format)
 
     async def setitem(self, key: str, value: Any) -> None:
         """
@@ -1805,6 +1901,54 @@ class Group(SyncMixin):
         obj = sync(AsyncGroup.open(store, zarr_format=zarr_format))
         return cls(obj)
 
+    def copy_to(
+        self,
+        store: StoreLike,
+        *,
+        path: str | None = None,
+        overwrite: bool = False,
+        use_consolidated_for_children: bool = True,
+        write_order: Literal["data_first", "metadata_first"] | None = None,
+    ) -> Group:
+        """
+        Copy this group and all its contents to a new store.
+
+        Parameters
+        ----------
+        store : StoreLike
+            The store to copy to.
+        path : str, optional
+            Group path within the destination store.
+        overwrite : bool, optional
+            If True, overwrite any existing data in the target store. Default is False.
+        use_consolidated_for_children : bool, default True
+            Whether to use the consolidated metadata of child groups when iterating over the store contents.
+            Note that this only affects groups loaded from the store. If the current Group already has
+            consolidated metadata, it will always be used.
+        write_order : {"data_first", "metadata_first"}, optional
+            The order in which to write objects to the destination. ``"data_first"`` (the default
+            behaviour when None, via the ``copy.write_order`` config value) copies all data first,
+            then metadata, with the root group metadata written dead last, so an interrupted copy
+            never exposes an index pointing at absent data. ``"metadata_first"`` writes metadata
+            first, so the hierarchy is browsable mid-copy with missing chunks reading as ``fill_value``.
+
+        Returns
+        -------
+        Group
+            The new group in the target store.
+        """
+        return Group(
+            sync(
+                self._async_group.copy_to(
+                    store=store,
+                    path=path,
+                    overwrite=overwrite,
+                    use_consolidated_for_children=use_consolidated_for_children,
+                    write_order=write_order,
+                )
+            )
+        )
+
     def __getitem__(self, path: str) -> AnyArray | Group:
         """Obtain a group member.
 
@@ -2327,13 +2471,22 @@ class Group(SyncMixin):
             self._async_group.tree(expand=expand, level=level, max_nodes=max_nodes, plain=plain)
         )
 
-    def create_group(self, name: str, **kwargs: Any) -> Group:
+    def create_group(
+        self,
+        name: str,
+        overwrite: bool = False,
+        attributes: dict[str, Any] | None = None,
+    ) -> Group:
         """Create a sub-group.
 
         Parameters
         ----------
         name : str
             Name of the new subgroup.
+        overwrite : bool, optional
+            If True, do not raise an error if the group already exists.
+        attributes : dict, optional
+            Group attributes.
 
         Returns
         -------
@@ -2347,7 +2500,15 @@ class Group(SyncMixin):
         >>> subgroup
         <Group memory://.../subgroup>
         """
-        return Group(self._sync(self._async_group.create_group(name, **kwargs)))
+        return Group(
+            self._sync(
+                self._async_group.create_group(
+                    name,
+                    overwrite=overwrite,
+                    attributes=attributes,
+                )
+            )
+        )
 
     def require_group(self, name: str, **kwargs: Any) -> Group:
         """Obtain a sub-group, creating one if it doesn't exist.

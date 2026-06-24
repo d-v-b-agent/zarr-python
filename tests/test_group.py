@@ -8,6 +8,7 @@ import pickle
 import re
 import time
 import warnings
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
@@ -59,6 +60,91 @@ if TYPE_CHECKING:
 
     from zarr.core.buffer.core import Buffer
     from zarr.core.common import JSON, ZarrFormat
+
+
+def is_deprecated(method: Callable[..., Any]) -> bool:
+    """Check if a method is marked as deprecated."""
+    # Check for @deprecated decorator
+    return hasattr(method, "__deprecated__") or (
+        hasattr(method, "__wrapped__") and hasattr(method.__wrapped__, "__deprecated__")
+    )
+
+
+def get_method_names(cls: type) -> list[str]:
+    """Extract public method names from a class, excluding deprecated methods."""
+    return [
+        name
+        for name, method in inspect.getmembers(cls, predicate=inspect.isfunction)
+        if not name.startswith("_") and not is_deprecated(method)
+    ]
+
+
+def get_method_signature(cls: type, method_name: str) -> dict[str, Any]:
+    """Get the signature of a method from a class."""
+    method = getattr(cls, method_name)
+    sig = inspect.signature(method)
+    return {name: param for name, param in sig.parameters.items() if name != "self"}
+
+
+# TODO Go one by one through the methods in skipped and fix the mismatches.
+@pytest.mark.parametrize(
+    ("sync_class", "async_class", "skip_methods"),
+    [
+        (
+            Group,
+            AsyncGroup,
+            ["create", "update_attributes_async", "get", "require_array", "require_group"],
+        )
+    ],
+)
+def test_class_method_parameters_match(
+    sync_class: type, async_class: type, skip_methods: list[str]
+) -> None:
+    """
+    Test that methods for classes and their async counterparts match.
+
+    Tests that the parameters for sync and async methods match. This test,
+    tests parameter names, types, and default values.
+    """
+
+    method_names = get_method_names(sync_class)
+    for method in skip_methods:
+        method_names.remove(method)
+
+    for method_name in method_names:
+        assert hasattr(async_class, method_name), (
+            f"Async class {async_class.__name__} missing method '{method_name}'"
+        )
+
+        sync_params = get_method_signature(sync_class, method_name)
+        async_params = get_method_signature(async_class, method_name)
+
+        sync_param_names = set(sync_params.keys())
+        async_param_names = set(async_params.keys())
+
+        assert sync_param_names == async_param_names, (
+            f"Parameter names don't match for '{method_name}'. "
+            f"Sync: {sync_param_names}, Async: {async_param_names}"
+        )
+
+        mismatches = []
+        for param_name in sync_params:
+            sync_param = sync_params[param_name]
+            async_param = async_params[param_name]
+
+            if sync_param.annotation != async_param.annotation:
+                mismatches.append(
+                    f"{param_name}: annotation mismatch "
+                    f"(sync: {sync_param.annotation}, async: {async_param.annotation})"
+                )
+
+            if sync_param.default != async_param.default:
+                mismatches.append(
+                    f"{param_name}: default mismatch "
+                    f"(sync: {sync_param.default}, async: {async_param.default})"
+                )
+
+        assert mismatches == [], f"Parameter mismatches in '{method_name}': {mismatches}"
 
 
 @pytest.fixture(params=["local", "memory", "zip"])
@@ -246,6 +332,327 @@ def test_group_members(store: Store, zarr_format: ZarrFormat, consolidated_metad
 
     with pytest.raises(ValueError, match="max_depth"):
         members_observed = group.members(max_depth=-1)
+
+
+@pytest.fixture
+def copy_to_test_data(
+    request: pytest.FixtureRequest,
+) -> tuple[Group, np.ndarray[Any, np.dtype[Any]], np.ndarray[Any, np.dtype[Any]], int, bool]:
+    """Fixture that creates test data for copy_to tests."""
+    zarr_format, shards, consolidate_metadata, src_path = request.param
+
+    src_store = MemoryStore()
+    src = zarr.open_group(
+        src_store,
+        path=src_path or None,
+        mode="w",
+        zarr_format=zarr_format,
+        attributes={"root": True},
+    )
+
+    subgroup = src.create_group("subgroup", attributes={"subgroup": True})
+
+    subgroup_arr_data = np.arange(50)
+    subgroup.create_array(
+        "subgroup_dataset",
+        shape=(50,),
+        chunks=(10,),
+        shards=shards,
+        dtype=subgroup_arr_data.dtype,
+    )
+    subgroup["subgroup_dataset"] = subgroup_arr_data
+
+    arr_data = np.arange(100)
+    src.create_array(
+        "dataset",
+        shape=(100,),
+        chunks=(10,),
+        shards=shards,
+        dtype=arr_data.dtype,
+    )
+    src["dataset"] = arr_data
+
+    src = consolidate(src_store, src, consolidate_metadata, zarr_format, path=src_path)
+
+    return src, arr_data, subgroup_arr_data, zarr_format, consolidate_metadata
+
+
+def consolidate(
+    src_store: MemoryStore,
+    src: Group,
+    consolidate_metadata: bool,
+    zarr_format: int,
+    path: str = "",
+) -> Group:
+    if consolidate_metadata:
+        subgroup_path = f"{path}/subgroup" if path else "subgroup"
+        if zarr_format == 3:
+            with pytest.warns(ZarrUserWarning, match="Consolidated metadata is currently"):
+                src = zarr.consolidate_metadata(src_store, path=path)
+            with pytest.warns(ZarrUserWarning, match="Consolidated metadata is currently"):
+                zarr.consolidate_metadata(src_store, path=subgroup_path)
+        else:
+            src = zarr.consolidate_metadata(src_store, path=path)
+            zarr.consolidate_metadata(src_store, path=subgroup_path)
+    return src
+
+
+def check_consolidated_metadata(
+    dst_store_root: MemoryStore,
+    consolidate_metadata: bool,
+    zarr_format: int,
+    path: str | None = None,
+) -> None:
+    sub_path = "subgroup" if path is None else f"{path}/subgroup"
+    if consolidate_metadata:
+        assert zarr.open_group(dst_store_root, path=path).metadata.consolidated_metadata
+        if zarr_format == 3:
+            assert zarr.open_group(dst_store_root, path=sub_path).metadata.consolidated_metadata
+    else:
+        assert not zarr.open_group(dst_store_root).metadata.consolidated_metadata
+        assert not zarr.open_group(dst_store_root, path=sub_path).metadata.consolidated_metadata
+
+
+@pytest.mark.parametrize(
+    "copy_to_test_data",
+    [
+        (2, None, False, ""),
+        (2, None, True, ""),
+        (3, (50,), False, ""),
+        (3, (50,), True, ""),
+        (3, (50,), False, "nested/source"),
+    ],
+    indirect=True,
+)
+def test_copy_to(
+    copy_to_test_data: tuple[
+        Group, np.ndarray[Any, np.dtype[Any]], np.ndarray[Any, np.dtype[Any]], int, bool
+    ],
+) -> None:
+    src, arr_data, subgroup_arr_data, zarr_format, consolidate_metadata = copy_to_test_data
+
+    dst_store = MemoryStore()
+
+    dst = src.copy_to(dst_store, overwrite=True)
+
+    assert dst.attrs.get("root") is True
+
+    subgroup = dst["subgroup"]
+    assert isinstance(subgroup, Group)
+    assert subgroup.attrs.get("subgroup") is True
+
+    copied_arr = dst["dataset"]
+    copied_data = copied_arr[:]
+    assert np.array_equal(copied_data, arr_data)
+
+    copied_subgroup_arr = subgroup["subgroup_dataset"]
+    copied_subgroup_data = copied_subgroup_arr[:]
+    assert np.array_equal(copied_subgroup_data, subgroup_arr_data)
+
+    check_consolidated_metadata(dst_store, consolidate_metadata, zarr_format)
+
+
+@pytest.mark.parametrize(
+    "copy_to_test_data",
+    [
+        (2, None, False, ""),
+        (2, None, True, ""),
+        (3, (50,), False, ""),
+        (3, (50,), True, ""),
+        (3, (50,), False, "nested/source"),
+    ],
+    indirect=True,
+)
+def test_copy_to_with_path(
+    copy_to_test_data: tuple[
+        Group, np.ndarray[Any, np.dtype[Any]], np.ndarray[Any, np.dtype[Any]], int, bool
+    ],
+) -> None:
+    src, arr_data, subgroup_arr_data, zarr_format, consolidate_metadata = copy_to_test_data
+
+    dst_store = MemoryStore()
+    dst = src.copy_to(dst_store, path="sub/snapshot", overwrite=True)
+
+    assert dst.attrs.get("root") is True
+    assert dst.store_path.path == "sub/snapshot"
+
+    subgroup = dst["subgroup"]
+    assert isinstance(subgroup, Group)
+    assert subgroup.attrs.get("subgroup") is True
+
+    copied_arr = dst["dataset"]
+    copied_data = copied_arr[:]
+    assert np.array_equal(copied_data, arr_data)
+
+    copied_subgroup_arr = subgroup["subgroup_dataset"]
+    copied_subgroup_data = copied_subgroup_arr[:]
+    assert np.array_equal(copied_subgroup_data, subgroup_arr_data)
+
+    check_consolidated_metadata(dst_store, consolidate_metadata, zarr_format, path="sub/snapshot")
+
+
+def test_copy_to_overwrite_false_raises(zarr_format: ZarrFormat) -> None:
+    """copy_to with overwrite=False raises when a node already exists at the destination."""
+    src = zarr.open_group(MemoryStore(), mode="w", zarr_format=zarr_format)
+    dst_store = MemoryStore()
+    zarr.open_group(dst_store, mode="w", zarr_format=zarr_format)
+
+    with pytest.raises((ContainsGroupError, ContainsArrayError)):
+        src.copy_to(dst_store, overwrite=False)
+
+
+def test_copy_to_skips_foreign_keys(zarr_format: ZarrFormat) -> None:
+    """copy_to copies only the data keys an array's metadata defines, not foreign keys under its prefix."""
+    src_store = MemoryStore()
+    src = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    arr = src.create_array("dataset", shape=(10,), chunks=(5,), dtype="int64")
+    arr[:] = np.arange(10)
+
+    # Plant a key under the array prefix that is not a defined chunk or metadata key.
+    foreign_key = "dataset/not_a_chunk_or_metadata_key"
+    sync(src_store.set(foreign_key, default_buffer_prototype().buffer.from_bytes(b"junk")))
+
+    dst_store = MemoryStore()
+    src.copy_to(dst_store, overwrite=True)
+
+    dst_keys = sync(_collect_aiterator(dst_store.list()))
+    assert foreign_key not in dst_keys
+    # The array data itself was copied.
+    assert np.array_equal(zarr.open_group(dst_store)["dataset"][:], np.arange(10))
+
+
+def test_copy_to_skips_unwritten_chunks(zarr_format: ZarrFormat) -> None:
+    """copy_to reproduces exactly the source keys, materializing no unwritten chunks (sparse arrays)."""
+    src_store = MemoryStore()
+    src = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    # 10 chunks, but write only the first, leaving 9 chunks absent from the store.
+    arr = src.create_array("dataset", shape=(100,), chunks=(10,), dtype="int64")
+    arr[0:10] = np.arange(10)
+
+    src_keys = set(sync(_collect_aiterator(src_store.list())))
+    # Guard: the source really is sparse, so the test can detect spuriously created chunks.
+    assert sum(1 for k in src_keys if "dataset" in k and "0" in k.rsplit("/", 1)[-1]) == 1
+
+    dst_store = MemoryStore()
+    src.copy_to(dst_store, overwrite=True)
+
+    # A faithful copy produces exactly the same keys: no unwritten chunks were created.
+    assert set(sync(_collect_aiterator(dst_store.list()))) == src_keys
+
+
+class _RecordingMemoryStore(MemoryStore):
+    """A MemoryStore that records the order in which keys are written via ``set``."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.set_order: list[str] = []
+
+    async def set(self, key: str, value: Any, byte_range: Any = None) -> None:
+        await super().set(key, value, byte_range)
+        self.set_order.append(key)
+
+
+def _is_metadata_key(key: str) -> bool:
+    return key.rsplit("/", 1)[-1] in ("zarr.json", ".zarray", ".zgroup", ".zattrs", ".zmetadata")
+
+
+def _make_copy_source(zarr_format: ZarrFormat) -> Group:
+    src_store = MemoryStore()
+    src = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    arr = src.create_array("dataset", shape=(20,), chunks=(5,), dtype="int64")
+    arr[:] = np.arange(20)
+    return src
+
+
+def test_copy_to_data_first_writes_data_then_metadata(zarr_format: ZarrFormat) -> None:
+    """data_first: every data object is written before any metadata, and root metadata is last."""
+    src = _make_copy_source(zarr_format)
+    dst_store = _RecordingMemoryStore()
+    src.copy_to(dst_store, overwrite=True, write_order="data_first")
+
+    order = dst_store.set_order
+    data_idx = [i for i, k in enumerate(order) if not _is_metadata_key(k)]
+    meta_idx = [i for i, k in enumerate(order) if _is_metadata_key(k)]
+    assert data_idx
+    assert meta_idx
+    # All data precedes all metadata.
+    assert max(data_idx) < min(meta_idx)
+    # The root group's metadata document (the hierarchy index) is written dead last.
+    assert _is_metadata_key(order[-1])
+    assert "/" not in order[-1]
+
+
+def test_copy_to_metadata_first_writes_metadata_then_data(zarr_format: ZarrFormat) -> None:
+    """metadata_first: all metadata is written before any data object."""
+    src = _make_copy_source(zarr_format)
+    dst_store = _RecordingMemoryStore()
+    src.copy_to(dst_store, overwrite=True, write_order="metadata_first")
+
+    order = dst_store.set_order
+    data_idx = [i for i, k in enumerate(order) if not _is_metadata_key(k)]
+    meta_idx = [i for i, k in enumerate(order) if _is_metadata_key(k)]
+    assert data_idx
+    assert meta_idx
+    assert max(meta_idx) < min(data_idx)
+
+
+def test_copy_to_default_write_order_follows_config(zarr_format: ZarrFormat) -> None:
+    """With no write_order argument, copy_to honors the copy.write_order config value."""
+    src = _make_copy_source(zarr_format)
+    dst_store = _RecordingMemoryStore()
+    with zarr_config.set({"copy.write_order": "metadata_first"}):
+        src.copy_to(dst_store, overwrite=True)
+    order = dst_store.set_order
+    data_idx = [i for i, k in enumerate(order) if not _is_metadata_key(k)]
+    meta_idx = [i for i, k in enumerate(order) if _is_metadata_key(k)]
+    assert max(meta_idx) < min(data_idx)
+
+
+def test_copy_to_invalid_write_order_raises(zarr_format: ZarrFormat) -> None:
+    src = zarr.open_group(MemoryStore(), mode="w", zarr_format=zarr_format)
+    with pytest.raises(ValueError, match="write_order"):
+        src.copy_to(MemoryStore(), overwrite=True, write_order="sideways")  # type: ignore[arg-type]
+
+
+def test_copy_to_streams_array_with_huge_grid(zarr_format: ZarrFormat) -> None:
+    """
+    copy_to streams stored keys rather than enumerating the chunk grid.
+
+    We build a sparse array whose chunk grid is astronomically large (~1e12 chunks) by writing a
+    small array and then rewriting its stored metadata to claim a huge shape -- the situation that
+    arises when opening an array written by another implementation. ``create_array`` itself does
+    work proportional to the chunk count, so the array is constructed via metadata surgery. Any
+    copy that materialized the chunk grid would hang here; only a streaming copy (list stored keys
+    + O(1) recognition) can reproduce exactly the keys that exist.
+    """
+    huge = 1_000_000_000_000
+    src_store = MemoryStore()
+    src = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    arr = src.create_array("dataset", shape=(4,), chunks=(1,), dtype="int64")
+    arr[0] = 10
+    arr[3] = 13  # chunk index 3 stays in-bounds after the shape grows
+
+    # Rewrite the stored metadata to claim a huge shape, leaving the two chunks in place.
+    proto = default_buffer_prototype()
+    meta_key = "dataset/zarr.json" if zarr_format == 3 else "dataset/.zarray"
+    raw = sync(src_store.get(meta_key, prototype=proto))
+    assert raw is not None
+    doc = json.loads(raw.to_bytes())
+    doc["shape"] = [huge]
+    sync(src_store.set(meta_key, proto.buffer.from_bytes(json.dumps(doc).encode())))
+
+    reopened = zarr.open_group(src_store)
+    src_keys = set(sync(_collect_aiterator(src_store.list())))
+
+    dst_store = MemoryStore()
+    reopened.copy_to(dst_store, overwrite=True)
+
+    # A faithful copy reproduces exactly the keys that exist in the source.
+    assert set(sync(_collect_aiterator(dst_store.list()))) == src_keys
+    copied = zarr.open_group(dst_store)["dataset"]
+    assert isinstance(copied, Array)
+    assert copied.shape == (huge,)
+    assert copied[3] == 13
 
 
 def test_group(store: Store, zarr_format: ZarrFormat) -> None:

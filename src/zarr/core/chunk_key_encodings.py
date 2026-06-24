@@ -54,6 +54,59 @@ class ChunkKeyEncoding(ABC, Metadata):
         """
         raise NotImplementedError(f"{self.__class__.__name__} does not implement decode_chunk_key.")
 
+    def supports_decode(self) -> bool:
+        """
+        Whether this encoding can decode chunk keys back into coordinates.
+
+        True when ``decode_chunk_key`` is overridden (as it is for the built-in ``default`` and
+        ``v2`` encodings). Callers that need to recognize chunk keys -- e.g. to validate or filter
+        store keys without enumerating the whole chunk grid -- can use this to decide whether
+        [`is_chunk_key`][zarr.core.chunk_key_encodings.ChunkKeyEncoding.is_chunk_key] is usable.
+        """
+        return type(self).decode_chunk_key is not ChunkKeyEncoding.decode_chunk_key
+
+    def is_chunk_key(self, key: str, *, grid_shape: tuple[int, ...]) -> bool:
+        """
+        Return whether ``key`` is a valid chunk key for a chunk grid of shape ``grid_shape``.
+
+        A key is valid when it is a well-formed, *canonical* encoding of chunk coordinates of the
+        right dimensionality (``len(grid_shape)``) whose coordinates all fall within the grid
+        (``0 <= coord < grid_shape[dim]``). Canonical means the key round-trips:
+        ``encode_chunk_key(decode_chunk_key(key)) == key``, so non-canonical strings such as a
+        zero-padded ``"c/01"`` are rejected, as are metadata documents and foreign keys that happen
+        to share the array's prefix.
+
+        This is O(1) in the number of stored chunks, so it can classify store keys discovered by
+        listing without materializing the chunk grid -- the key primitive for streaming operations
+        over arrays with very large numbers of chunks. Requires
+        [`supports_decode`][zarr.core.chunk_key_encodings.ChunkKeyEncoding.supports_decode]; raises
+        ``NotImplementedError`` otherwise.
+
+        Parameters
+        ----------
+        key : str
+            The candidate chunk key, relative to the array's path.
+        grid_shape : tuple[int, ...]
+            The number of chunks along each dimension of the (top-level / stored-object) chunk
+            grid. For a sharded array this is the shard grid, since shards are the stored objects.
+
+        Returns
+        -------
+        bool
+        """
+        ndim = len(grid_shape)
+        # A zero-dimensional array stores its single chunk under a special key ("c" for the
+        # default encoding, "0" for v2) that does not decode back to an empty coordinate tuple.
+        if ndim == 0:
+            return key == self.encode_chunk_key(())
+        try:
+            coords = self.decode_chunk_key(key)
+        except (ValueError, IndexError):
+            return False
+        if len(coords) != ndim or self.encode_chunk_key(coords) != key:
+            return False
+        return all(0 <= coord < size for coord, size in zip(coords, grid_shape, strict=True))
+
     @abstractmethod
     def encode_chunk_key(self, chunk_coords: tuple[int, ...]) -> str:
         """
@@ -79,7 +132,12 @@ class DefaultChunkKeyEncoding(ChunkKeyEncoding):
     def decode_chunk_key(self, chunk_key: str) -> tuple[int, ...]:
         if chunk_key == "c":
             return ()
-        return tuple(map(int, chunk_key[1:].split(self.separator)))
+        # Keys are "c" followed by the separator and the separator-joined coordinates,
+        # e.g. "c/0/1" or "c.0.1". Strip the leading "c<separator>" before splitting.
+        prefix = "c" + self.separator
+        if not chunk_key.startswith(prefix):
+            raise ValueError(f"Invalid chunk key {chunk_key!r} for {self.name} encoding.")
+        return tuple(int(part) for part in chunk_key[len(prefix) :].split(self.separator))
 
     def encode_chunk_key(self, chunk_coords: tuple[int, ...]) -> str:
         return self.separator.join(map(str, ("c",) + chunk_coords))

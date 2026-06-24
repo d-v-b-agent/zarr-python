@@ -72,7 +72,7 @@ from zarr.core.dtype.npy.common import NUMPY_ENDIANNESS_STR, endianness_from_num
 from zarr.core.group import AsyncGroup
 from zarr.core.indexing import BasicIndexer, _iter_grid, _iter_regions
 from zarr.core.metadata.v2 import ArrayV2Metadata
-from zarr.core.sync import sync
+from zarr.core.sync import _collect_aiterator, sync
 from zarr.errors import (
     ContainsArrayError,
     ContainsGroupError,
@@ -2374,3 +2374,112 @@ async def test_create_array_chunks_3d(
     shape = (10, 12, 15)
     arr = await create_array(store={}, shape=shape, chunks=chunk_input, dtype="float64")
     assert arr.write_chunk_sizes == expected
+
+
+def test_array_copy_to(zarr_format: ZarrFormat) -> None:
+    """Array.copy_to performs a faithful byte-level copy of a single array node."""
+    src_store = MemoryStore()
+    g = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    a = g.create_array("dataset", shape=(30,), chunks=(7,), dtype="int64")
+    a[:] = np.arange(30)
+
+    arr = zarr.open_group(src_store)["dataset"]
+    assert isinstance(arr, zarr.Array)
+
+    dst_store = MemoryStore()
+    copied = arr.copy_to(dst_store, overwrite=True)
+    assert isinstance(copied, zarr.Array)
+    assert np.array_equal(copied[:], np.arange(30))
+
+
+def test_array_copy_to_with_path(zarr_format: ZarrFormat) -> None:
+    """Array.copy_to honors a destination path."""
+    src_store = MemoryStore()
+    g = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    a = g.create_array("dataset", shape=(15,), chunks=(4,), dtype="int64")
+    a[:] = np.arange(15)
+    arr = zarr.open_group(src_store)["dataset"]
+    assert isinstance(arr, zarr.Array)
+
+    dst_store = MemoryStore()
+    copied = arr.copy_to(dst_store, path="nested/clone", overwrite=True)
+    assert copied.store_path.path == "nested/clone"
+    assert np.array_equal(copied[:], np.arange(15))
+
+
+def test_array_copy_to_overwrite_false_raises(zarr_format: ZarrFormat) -> None:
+    """Array.copy_to with overwrite=False raises when the destination is occupied."""
+    src_store = MemoryStore()
+    g = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    a = g.create_array("dataset", shape=(10,), chunks=(5,), dtype="int64")
+    a[:] = np.arange(10)
+    arr = zarr.open_group(src_store)["dataset"]
+    assert isinstance(arr, zarr.Array)
+
+    dst_store = MemoryStore()
+    # Put a group at the destination root so the target location is occupied.
+    zarr.open_group(dst_store, mode="w", zarr_format=zarr_format)
+    with pytest.raises((ContainsArrayError, ContainsGroupError)):
+        arr.copy_to(dst_store, overwrite=False)
+
+
+def test_array_copy_to_skips_foreign_and_unwritten(zarr_format: ZarrFormat) -> None:
+    """Array.copy_to copies only defined, written data keys; foreign keys and gaps are skipped."""
+    src_store = MemoryStore()
+    g = zarr.open_group(src_store, mode="w", zarr_format=zarr_format)
+    a = g.create_array("dataset", shape=(100,), chunks=(10,), dtype="int64")
+    a[0:10] = np.arange(10)  # only the first chunk written -> sparse
+    # Plant a foreign key under the array prefix.
+    sync(
+        src_store.set("dataset/not_a_chunk", default_buffer_prototype().buffer.from_bytes(b"junk"))
+    )
+
+    arr = zarr.open_group(src_store)["dataset"]
+    assert isinstance(arr, zarr.Array)
+    dst_store = MemoryStore()
+    arr.copy_to(dst_store, overwrite=True)
+
+    dst_keys = set(sync(_collect_aiterator(dst_store.list())))
+    # The foreign key (which would relativize to "not_a_chunk") was not copied.
+    assert "not_a_chunk" not in dst_keys
+    # The one written chunk round-trips; the array is faithfully reproduced.
+    copied = zarr.open_array(dst_store)
+    assert np.array_equal(copied[0:10], np.arange(10))
+
+
+def test_copy_keys_bounds_in_flight_transfers() -> None:
+    """_copy_keys streams pairs and keeps at most ``limit`` transfers in flight."""
+    import asyncio
+
+    from zarr.core.array import _aiter_pairs, _copy_keys
+
+    limit = 4
+    state = {"in_flight": 0, "max_in_flight": 0}
+
+    async def copy_one(src_key: str, dst_key: str) -> None:
+        state["in_flight"] += 1
+        state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+        await asyncio.sleep(0)
+        state["in_flight"] -= 1
+
+    pairs = [(f"s{i}", f"d{i}") for i in range(50)]
+    sync(_copy_keys(_aiter_pairs(pairs), copy_one, limit))
+
+    assert state["max_in_flight"] <= limit
+    assert state["max_in_flight"] > 1  # concurrency was actually exercised
+
+
+def test_copy_keys_propagates_exceptions() -> None:
+    """_copy_keys surfaces an exception raised by an individual transfer."""
+    import asyncio
+
+    from zarr.core.array import _aiter_pairs, _copy_keys
+
+    async def copy_one(src_key: str, dst_key: str) -> None:
+        await asyncio.sleep(0)
+        if src_key == "s3":
+            raise RuntimeError("boom")
+
+    pairs = [(f"s{i}", f"d{i}") for i in range(10)]
+    with pytest.raises(RuntimeError, match="boom"):
+        sync(_copy_keys(_aiter_pairs(pairs), copy_one, 4))

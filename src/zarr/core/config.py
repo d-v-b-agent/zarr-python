@@ -103,6 +103,7 @@ config = Config(
                 "sharding_coalesce_max_bytes": 16 << 20,  # 16 MiB
             },
             "async": {"concurrency": 10, "timeout": None},
+            "copy": {"write_order": "data_first"},
             "threading": {"max_workers": None},
             "json_indent": 2,
             "codec_pipeline": {

@@ -32,12 +32,13 @@ import numpy as np
 
 from zarr.core._json import json_to_buffer
 from zarr.core.array_spec import ArrayConfig, ArraySpec
-from zarr.core.chunk_key_encodings import parse_separator
+from zarr.core.chunk_key_encodings import ChunkKeyEncoding, V2ChunkKeyEncoding, parse_separator
 from zarr.core.common import (
     JSON,
     ZARRAY_JSON,
     ZATTRS_JSON,
     MemoryOrder,
+    ceildiv,
     parse_shapelike,
 )
 from zarr.core.config import config, parse_indexing_order
@@ -115,6 +116,26 @@ class ArrayV2Metadata(Metadata):
     @property
     def ndim(self) -> int:
         return len(self.shape)
+
+    @property
+    def chunk_key_encoding(self) -> ChunkKeyEncoding:
+        """The chunk key encoding for this array (a v2 encoding using its dimension separator)."""
+        return V2ChunkKeyEncoding(separator=self.dimension_separator)
+
+    def is_chunk_key(self, key: str) -> bool:
+        """
+        Return whether ``key`` (relative to the array's path) is a valid storage key for one of
+        this array's stored chunks.
+
+        A key is valid when it is a well-formed, canonical, in-bounds chunk key per this array's
+        chunk key encoding and grid (see
+        [`ChunkKeyEncoding.is_chunk_key`][zarr.core.chunk_key_encodings.ChunkKeyEncoding.is_chunk_key]).
+        Metadata documents and foreign keys that share the array's prefix return False. This is
+        O(1) in the number of chunks, so store keys can be classified by listing rather than by
+        enumerating the chunk grid.
+        """
+        grid_shape = tuple(ceildiv(s, c) for s, c in zip(self.shape, self.chunks, strict=True))
+        return self.chunk_key_encoding.is_chunk_key(key, grid_shape=grid_shape)
 
     @cached_property
     def chunk_grid(self) -> ChunkGrid:
