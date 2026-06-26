@@ -213,10 +213,22 @@ class ZDType[DType: TBaseDType, Scalar: TBaseScalar](ABC):
             The JSON-serializable representation of the wrapped data type
         """
         if zarr_format == 2:
-            return {"name": self._zarr_v3_name, "object_codec_id": self.object_codec_id}
+            return self._to_json_v2()
         if zarr_format == 3:
-            return self._zarr_v3_name
+            return self._to_json_v3()
         raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
+
+    def _to_json_v2(self) -> DTypeSpec_V2:
+        """
+        Serialize this ZDType to its Zarr V2 JSON form. See ``to_json`` for the default behavior.
+        """
+        return {"name": self._zarr_v3_name, "object_codec_id": self.object_codec_id}
+
+    def _to_json_v3(self) -> DTypeSpec_V3:
+        """
+        Serialize this ZDType to its Zarr V3 JSON form. See ``to_json`` for the default behavior.
+        """
+        return self._zarr_v3_name
 
     @abstractmethod
     def _check_scalar(self, data: object) -> bool:
