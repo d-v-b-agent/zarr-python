@@ -50,7 +50,15 @@ from zarr.core.dtype.npy.string import (
     VariableLengthUTF8,
     VariableLengthUTF8JSON_V2,
 )
-from zarr.core.dtype.registry import DataTypeRegistry
+from zarr.core.dtype.registry import (
+    DataTypeRegistry,
+    data_type_registry,
+    load_data_type_entrypoints,
+    match_dtype,
+    match_json,
+    register_data_type,
+    unregister_data_type,
+)
 from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar, ZDType
 
 __all__ = [
@@ -97,11 +105,14 @@ __all__ = [
     "VariableLengthUTF8JSON_V2",
     "ZDType",
     "data_type_registry",
+    "load_data_type_entrypoints",
+    "match_dtype",
+    "match_json",
     "parse_data_type",
     "parse_dtype",
+    "register_data_type",
+    "unregister_data_type",
 ]
-
-data_type_registry = DataTypeRegistry()
 
 IntegerDType = Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
 INTEGER_DTYPE: Final = Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64
@@ -157,7 +168,10 @@ type ZDTypeLike = npt.DTypeLike | ZDType[TBaseDType, TBaseScalar] | Mapping[str,
 
 for dtype in ANY_DTYPE:
     # mypy does not know that all the elements of ANY_DTYPE are subclasses of ZDType
-    data_type_registry.register(dtype._zarr_v3_name, dtype)  # type: ignore[arg-type]
+    register_data_type(dtype)  # type: ignore[arg-type]
+
+# Register any data types advertised by third-party packages via entry points.
+load_data_type_entrypoints()
 
 
 # TODO: find a better name for this function
@@ -174,7 +188,7 @@ def get_data_type_from_native_dtype(dtype: npt.DTypeLike) -> ZDType[TBaseDType, 
             na_dtype = np.dtype(dtype)
     else:
         na_dtype = dtype
-    return data_type_registry.match_dtype(dtype=na_dtype)
+    return match_dtype(na_dtype)
 
 
 def get_data_type_from_json(
@@ -184,7 +198,7 @@ def get_data_type_from_json(
     Given a JSON representation of a data type and a Zarr format version,
     attempt to create a ZDType instance from the registered ZDType classes.
     """
-    return data_type_registry.match_json(dtype_spec, zarr_format=zarr_format)
+    return match_json(dtype_spec, zarr_format=zarr_format)
 
 
 def parse_data_type(

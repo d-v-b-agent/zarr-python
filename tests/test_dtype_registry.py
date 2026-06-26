@@ -13,6 +13,11 @@ from zarr.core.dtype import (
     TBaseDType,
     TBaseScalar,
     get_data_type_from_json,
+    load_data_type_entrypoints,
+    match_dtype,
+    match_json,
+    register_data_type,
+    unregister_data_type,
 )
 from zarr.core.dtype.common import unpack_dtype_json
 from zarr.dtype import (  # type: ignore[attr-defined]
@@ -20,7 +25,6 @@ from zarr.dtype import (  # type: ignore[attr-defined]
     FixedLengthUTF32,
     VariableLengthUTF8,
     ZDType,
-    data_type_registry,
     parse_data_type,
     parse_dtype,
 )
@@ -33,7 +37,7 @@ from .test_dtype.conftest import zdtype_examples
 
 @pytest.fixture
 def data_type_registry_fixture() -> DataTypeRegistry:
-    return DataTypeRegistry()
+    return {}
 
 
 class TestRegistry:
@@ -42,23 +46,25 @@ class TestRegistry:
         """
         Test that registering a dtype in a data type registry works.
         """
-        data_type_registry_fixture.register(Bool._zarr_v3_name, Bool)
-        assert data_type_registry_fixture.get(Bool._zarr_v3_name) == Bool
-        assert isinstance(data_type_registry_fixture.match_dtype(np.dtype("bool")), Bool)
+        register_data_type(Bool, registry=data_type_registry_fixture)
+        assert data_type_registry_fixture[Bool._zarr_v3_name] == Bool
+        assert isinstance(match_dtype(np.dtype("bool"), registry=data_type_registry_fixture), Bool)
 
     @staticmethod
     def test_override(data_type_registry_fixture: DataTypeRegistry) -> None:
         """
         Test that registering a new dtype with the same name works (overriding the previous one).
         """
-        data_type_registry_fixture.register(Bool._zarr_v3_name, Bool)
+        register_data_type(Bool, registry=data_type_registry_fixture)
 
         class NewBool(Bool):
             def default_scalar(self) -> np.bool_:
                 return np.True_
 
-        data_type_registry_fixture.register(NewBool._zarr_v3_name, NewBool)
-        assert isinstance(data_type_registry_fixture.match_dtype(np.dtype("bool")), NewBool)
+        register_data_type(NewBool, registry=data_type_registry_fixture)
+        assert isinstance(
+            match_dtype(np.dtype("bool"), registry=data_type_registry_fixture), NewBool
+        )
 
     @staticmethod
     @pytest.mark.parametrize(
@@ -72,17 +78,19 @@ class TestRegistry:
         """
         Test that match_dtype resolves a numpy dtype into an instance of the correspond wrapper for that dtype.
         """
-        data_type_registry_fixture.register(wrapper_cls._zarr_v3_name, wrapper_cls)
-        assert isinstance(data_type_registry_fixture.match_dtype(np.dtype(dtype_str)), wrapper_cls)
+        register_data_type(wrapper_cls, registry=data_type_registry_fixture)
+        assert isinstance(
+            match_dtype(np.dtype(dtype_str), registry=data_type_registry_fixture), wrapper_cls
+        )
 
     @staticmethod
     def test_match_dtype_string_na_object_error(
         data_type_registry_fixture: DataTypeRegistry,
     ) -> None:
-        data_type_registry_fixture.register(VariableLengthUTF8._zarr_v3_name, VariableLengthUTF8)  # type: ignore[arg-type]
+        register_data_type(VariableLengthUTF8, registry=data_type_registry_fixture)  # type: ignore[arg-type]
         dtype: np.dtype[Any] = np.dtypes.StringDType(na_object=None)
         with pytest.raises(ValueError, match=r"Zarr data type resolution from StringDType.*failed"):
-            data_type_registry_fixture.match_dtype(dtype)
+            match_dtype(dtype, registry=data_type_registry_fixture)
 
     @staticmethod
     def test_unregistered_dtype(data_type_registry_fixture: DataTypeRegistry) -> None:
@@ -93,10 +101,10 @@ class TestRegistry:
         outside_dtype = np.dtype(outside_dtype_name)
         msg = f"No Zarr data type found that matches dtype '{outside_dtype!r}'"
         with pytest.raises(ValueError, match=re.escape(msg)):
-            data_type_registry_fixture.match_dtype(outside_dtype)
+            match_dtype(outside_dtype, registry=data_type_registry_fixture)
 
         with pytest.raises(KeyError):
-            data_type_registry_fixture.get(outside_dtype_name)
+            data_type_registry_fixture[outside_dtype_name]
 
     @staticmethod
     @pytest.mark.filterwarnings("ignore::zarr.core.dtype.common.UnstableSpecificationWarning")
@@ -106,7 +114,7 @@ class TestRegistry:
         Test that the registered dtypes can be retrieved from the registry.
         """
         skip_object_dtype(zdtype)
-        assert data_type_registry.match_dtype(zdtype.to_native_dtype()) == zdtype
+        assert match_dtype(zdtype.to_native_dtype()) == zdtype
 
     @staticmethod
     @pytest.mark.filterwarnings("ignore::zarr.core.dtype.common.UnstableSpecificationWarning")
@@ -115,10 +123,7 @@ class TestRegistry:
         zdtype: ZDType[TBaseDType, TBaseScalar], zarr_format: ZarrFormat
     ) -> None:
         assert (
-            data_type_registry.match_json(
-                zdtype.to_json(zarr_format=zarr_format), zarr_format=zarr_format
-            )
-            == zdtype
+            match_json(zdtype.to_json(zarr_format=zarr_format), zarr_format=zarr_format) == zdtype
         )
 
     @staticmethod
@@ -137,29 +142,29 @@ class TestRegistry:
         skip_object_dtype(zdtype)
         for _cls in get_args(AnyDType):
             if _cls is not type(zdtype):
-                data_type_registry_fixture.register(_cls._zarr_v3_name, _cls)
+                register_data_type(_cls, registry=data_type_registry_fixture)
 
         dtype_instance = zdtype.to_native_dtype()
 
         msg = f"No Zarr data type found that matches dtype '{dtype_instance!r}'"
         with pytest.raises(ValueError, match=re.escape(msg)):
-            data_type_registry_fixture.match_dtype(dtype_instance)
+            match_dtype(dtype_instance, registry=data_type_registry_fixture)
 
         instance_dict = zdtype.to_json(zarr_format=zarr_format)
         msg = f"No Zarr data type found that matches {instance_dict!r}"
         with pytest.raises(ValueError, match=re.escape(msg)):
-            data_type_registry_fixture.match_json(instance_dict, zarr_format=zarr_format)
+            match_json(instance_dict, zarr_format=zarr_format, registry=data_type_registry_fixture)
 
 
 @pytest.mark.usefixtures("set_path")
 def test_entrypoint_dtype(zarr_format: ZarrFormat) -> None:
     from package_with_entrypoint import TestDataType
 
-    data_type_registry._lazy_load()
+    load_data_type_entrypoints()
     instance = TestDataType()
     dtype_json = instance.to_json(zarr_format=zarr_format)
     assert get_data_type_from_json(dtype_json, zarr_format=zarr_format) == instance
-    data_type_registry.unregister(TestDataType._zarr_v3_name)
+    unregister_data_type(TestDataType._zarr_v3_name)
 
 
 @pytest.mark.filterwarnings("ignore::zarr.core.dtype.common.UnstableSpecificationWarning")

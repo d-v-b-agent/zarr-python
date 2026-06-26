@@ -11,7 +11,7 @@ from zarr.core.dtype.npy.time import DateTime64, TimeDelta64
 from zarr.core.dtype.wrapper import ZDType
 
 zdtype_examples: tuple[ZDType[Any, Any], ...] = ()
-for wrapper_cls in data_type_registry.contents.values():
+for wrapper_cls in data_type_registry.values():
     if wrapper_cls is Struct:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
