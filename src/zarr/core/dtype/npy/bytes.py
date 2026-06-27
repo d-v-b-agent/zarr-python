@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypedDict, TypeGuard, cast
 
@@ -465,6 +466,25 @@ class NullTerminatedBytes(
         return self.length
 
 
+# The Zarr V3 core spec names raw data types ``r<N>``, where N is the number of *bits* and must be
+# a multiple of 8 (e.g. "r8", "r16"). zarr-python's own canonical V3 form is the more explicit
+# ``{"name": "raw_bytes", "configuration": {"length_bytes": ...}}``, but we accept the spec form on
+# input so that raw arrays written by other Zarr V3 implementations can be read.
+_RAW_BYTES_SPEC_NAME = re.compile(r"^r(\d+)$")
+
+
+def _raw_bytes_spec_length_bytes(data: object) -> int | None:
+    """
+    If ``data`` is a Zarr V3 core-spec raw data type name (e.g. ``"r8"``), return its length in
+    bytes; otherwise return None. The number in the name is a bit count and must be a multiple of 8.
+    """
+    if isinstance(data, str) and (match := _RAW_BYTES_SPEC_NAME.match(data)) is not None:
+        num_bits = int(match.group(1))
+        if num_bits > 0 and num_bits % 8 == 0:
+            return num_bits // 8
+    return None
+
+
 @dataclass(frozen=True, kw_only=True)
 class RawBytes(NumpyNativeDTypeV2[np.dtypes.VoidDType[int], np.void], HasLength, HasItemSize):
     """
@@ -628,6 +648,10 @@ class RawBytes(NumpyNativeDTypeV2[np.dtypes.VoidDType[int], np.void], HasLength,
         """
         if cls._check_json_v3(data):
             return cls(length=data["configuration"]["length_bytes"])
+        # Also accept the Zarr V3 core spec form, e.g. "r8", "r16".
+        spec_length_bytes = _raw_bytes_spec_length_bytes(data)
+        if spec_length_bytes is not None:
+            return cls(length=spec_length_bytes)
         msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
         raise DataTypeValidationError(msg)
 

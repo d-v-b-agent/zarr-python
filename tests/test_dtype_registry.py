@@ -23,6 +23,7 @@ from zarr.core.dtype.common import unpack_dtype_json
 from zarr.dtype import (  # type: ignore[attr-defined]
     Bool,
     FixedLengthUTF32,
+    RawBytes,
     Struct,
     VariableLengthBytes,
     VariableLengthUTF8,
@@ -268,3 +269,24 @@ def test_v3_name_alias_parametrized() -> None:
     resolved = get_data_type_from_json(data, zarr_format=3)
     assert isinstance(resolved, Struct)
     assert resolved.to_json(zarr_format=3)["name"] == "struct"
+
+
+@pytest.mark.filterwarnings("ignore::zarr.core.dtype.common.UnstableSpecificationWarning")
+@pytest.mark.parametrize(("spec_name", "length"), [("r8", 1), ("r16", 2), ("r64", 8)])
+def test_raw_bytes_v3_spec_name(spec_name: str, length: int) -> None:
+    """The Zarr V3 core spec raw name ``r<N>`` (N bits) is accepted on input as RawBytes."""
+    resolved = get_data_type_from_json(spec_name, zarr_format=3)
+    assert isinstance(resolved, RawBytes)
+    assert resolved.length == length
+    # Aliases are input-only: RawBytes always writes its canonical configuration form.
+    assert resolved.to_json(zarr_format=3) == {
+        "name": "raw_bytes",
+        "configuration": {"length_bytes": length},
+    }
+
+
+@pytest.mark.parametrize("bad_name", ["r12", "r0", "r", "rabc", "r8x"])
+def test_raw_bytes_v3_spec_name_invalid(bad_name: str) -> None:
+    """Raw spec names with a non-positive or non-multiple-of-8 bit count do not resolve."""
+    with pytest.raises(ValueError, match="No Zarr data type found"):
+        get_data_type_from_json(bad_name, zarr_format=3)
