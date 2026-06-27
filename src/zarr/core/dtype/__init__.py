@@ -157,11 +157,11 @@ ANY_DTYPE: Final = (
     VariableLengthBytes,
 )
 
-# These are aliases for variable-length UTF-8 strings
-# We handle them when a user requests a data type instead of using NumPy's dtype inferece because
-# the default NumPy behavior -- to inspect the user-provided array data and choose
-# an appropriately sized U dtype -- is unworkable for Zarr.
-VLEN_UTF8_ALIAS: Final = ("str", str, "string")
+# These are aliases for variable-length UTF-8 strings: the python ``str`` type plus the data
+# type's declared Zarr V3 names ("string" and "str"). We handle them when a user requests a data
+# type instead of using NumPy's dtype inference because the default NumPy behavior -- to inspect
+# the user-provided array data and choose an appropriately sized U dtype -- is unworkable for Zarr.
+VLEN_UTF8_ALIAS: Final = (str, *VariableLengthUTF8._zarr_v3_names())
 
 # This type models inputs that can be coerced to a ZDType
 type ZDTypeLike = npt.DTypeLike | ZDType[TBaseDType, TBaseScalar] | Mapping[str, JSON] | str

@@ -68,10 +68,25 @@ class ZDType[DType: TBaseDType, Scalar: TBaseScalar](ABC):
     # this class will create a native data type
     dtype_cls: ClassVar[type[TBaseDType]]
     _zarr_v3_name: ClassVar[str]
+    # Alternative Zarr V3 names that are *accepted* on input (in array metadata or as a
+    # user-provided data type string) in addition to ``_zarr_v3_name``. The canonical
+    # ``_zarr_v3_name`` is always what gets written out; aliases are input-only. Most data types
+    # have no aliases.
+    _aliases: ClassVar[tuple[str, ...]] = ()
     # For data types backed by the NumPy object dtype in Zarr V2 (e.g. variable-length strings),
     # this is the id of the object codec used to encode values, e.g. "vlen-utf8". For all other
     # data types it is None. It is used by the default Zarr V2 (de)serialization below.
     object_codec_id: ClassVar[str | None] = None
+
+    @classmethod
+    def _zarr_v3_names(cls) -> tuple[str, ...]:
+        """All Zarr V3 names accepted for this data type: the canonical name plus any aliases."""
+        return (cls._zarr_v3_name, *cls._aliases)
+
+    @classmethod
+    def _check_zarr_v3_name(cls, name: object) -> bool:
+        """Whether ``name`` is this data type's canonical Zarr V3 name or one of its aliases."""
+        return name in cls._zarr_v3_names()
 
     @classmethod
     def _check_native_dtype(cls: type[Self], dtype: TBaseDType) -> TypeGuard[DType]:
@@ -155,9 +170,10 @@ class ZDType[DType: TBaseDType, Scalar: TBaseScalar](ABC):
         Construct an instance from the Zarr V3 JSON form of this data type.
 
         The default implementation handles parameter-free data types, whose Zarr V3 form is just
-        the data type name. Data types with a ``configuration`` object should override this.
+        the data type name (or one of its aliases). Data types with a ``configuration`` object
+        should override this.
         """
-        if data == cls._zarr_v3_name:
+        if cls._check_zarr_v3_name(data):
             return cls()
         raise DataTypeValidationError(
             f"Invalid Zarr V3 JSON representation of {cls.__name__}: {data!r}"

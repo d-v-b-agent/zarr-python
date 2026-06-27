@@ -23,8 +23,11 @@ from zarr.core.dtype.common import unpack_dtype_json
 from zarr.dtype import (  # type: ignore[attr-defined]
     Bool,
     FixedLengthUTF32,
+    Struct,
+    VariableLengthBytes,
     VariableLengthUTF8,
     ZDType,
+    data_type_registry,
     parse_data_type,
     parse_dtype,
 )
@@ -220,3 +223,48 @@ def test_parse_data_type(
     else:
         observed = dtype_parser_func(dtype_spec, zarr_format=zarr_format)
         assert observed == data_type
+
+
+# The complete alias surface across every built-in data type. Aliases are alternative Zarr V3
+# names accepted on input; the canonical ``_zarr_v3_name`` is always what gets written out. Most
+# data types have no aliases (an empty ``_aliases``). Update this mapping when adding aliases.
+EXPECTED_ALIASES: dict[str, tuple[str, ...]] = {
+    "string": ("str",),
+    "variable_length_bytes": ("bytes",),
+    "struct": ("structured",),
+}
+
+
+def test_alias_surface_is_complete() -> None:
+    """Every registered data type's declared aliases match the documented alias surface."""
+    observed = {
+        cls._zarr_v3_name: cls._aliases for cls in data_type_registry.values() if cls._aliases
+    }
+    assert observed == EXPECTED_ALIASES
+
+
+@pytest.mark.filterwarnings("ignore::zarr.core.dtype.common.UnstableSpecificationWarning")
+@pytest.mark.parametrize(
+    ("alias", "expected_cls"),
+    [
+        ("str", VariableLengthUTF8),
+        ("string", VariableLengthUTF8),
+        ("bytes", VariableLengthBytes),
+    ],
+)
+def test_v3_name_alias_resolves(alias: str, expected_cls: type[ZDType[Any, Any]]) -> None:
+    """A Zarr V3 name alias resolves to its data type, and the data type writes the canonical name."""
+    resolved = get_data_type_from_json(alias, zarr_format=3)
+    assert isinstance(resolved, expected_cls)
+    # Aliases are input-only: serialization always emits the canonical name, never the alias.
+    assert resolved.to_json(zarr_format=3) == expected_cls._zarr_v3_name
+    assert resolved.to_json(zarr_format=3) != alias or alias == expected_cls._zarr_v3_name
+
+
+@pytest.mark.filterwarnings("ignore::zarr.core.dtype.common.UnstableSpecificationWarning")
+def test_v3_name_alias_parametrized() -> None:
+    """The ``structured`` legacy name resolves to ``Struct``, which writes ``struct``."""
+    data = {"name": "structured", "configuration": {"fields": [["a", "int8"]]}}
+    resolved = get_data_type_from_json(data, zarr_format=3)
+    assert isinstance(resolved, Struct)
+    assert resolved.to_json(zarr_format=3)["name"] == "struct"

@@ -264,7 +264,7 @@ class Structured(ZDType[np.dtypes.VoidDType[int], np.void], HasItemSize):
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] == cls._zarr_v3_name
+            and cls._check_zarr_v3_name(data["name"])
             and isinstance(data["configuration"], dict)
             and set(data["configuration"].keys()) == {"fields"}
         )
@@ -515,13 +515,16 @@ class Struct(Structured):
     """
 
     _zarr_v3_name: ClassVar[Literal["struct"]] = "struct"  # type: ignore[assignment]
+    # "structured" is the legacy name for this data type; it is accepted on input but "struct"
+    # is always written out.
+    _aliases: ClassVar[tuple[str, ...]] = ("structured",)
 
     @classmethod
     def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[StructJSON_V3]:  # type: ignore[override]
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] in ("struct", "structured")
+            and cls._check_zarr_v3_name(data["name"])
             and isinstance(data["configuration"], dict)
             and set(data["configuration"].keys()) == {"fields"}
         )

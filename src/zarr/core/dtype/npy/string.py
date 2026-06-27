@@ -191,7 +191,7 @@ class FixedLengthUTF32(
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] == cls._zarr_v3_name
+            and cls._check_zarr_v3_name(data["name"])
             and "configuration" in data
             and isinstance(data["configuration"], dict)
             and set(data["configuration"].keys()) == {"length_bytes"}
@@ -403,6 +403,7 @@ class VariableLengthUTF8(ObjectCodecDTypeV2[np.dtypes.StringDType, str], HasObje
 
     dtype_cls = np.dtypes.StringDType  # type: ignore[assignment]
     _zarr_v3_name: ClassVar[Literal["string"]] = "string"
+    _aliases: ClassVar[tuple[str, ...]] = ("str",)
     object_codec_id: ClassVar[Literal["vlen-utf8"]] = "vlen-utf8"
 
     @classmethod

@@ -272,7 +272,7 @@ class NullTerminatedBytes(
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] == cls._zarr_v3_name
+            and cls._check_zarr_v3_name(data["name"])
             and isinstance(data["configuration"], dict)
             and "length_bytes" in data["configuration"]
             and isinstance(data["configuration"]["length_bytes"], int)
@@ -596,7 +596,7 @@ class RawBytes(NumpyNativeDTypeV2[np.dtypes.VoidDType[int], np.void], HasLength,
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] == cls._zarr_v3_name
+            and cls._check_zarr_v3_name(data["name"])
             and isinstance(data["configuration"], dict)
             and set(data["configuration"].keys()) == {"length_bytes"}
             and isinstance(data["configuration"]["length_bytes"], int)
@@ -809,6 +809,7 @@ class VariableLengthBytes(ObjectCodecDTypeV2[np.dtypes.ObjectDType, bytes], HasO
 
     dtype_cls = np.dtypes.ObjectDType
     _zarr_v3_name: ClassVar[Literal["variable_length_bytes"]] = "variable_length_bytes"
+    _aliases: ClassVar[tuple[str, ...]] = ("bytes",)
     object_codec_id: ClassVar[Literal["vlen-bytes"]] = "vlen-bytes"
 
     @classmethod
@@ -850,35 +851,6 @@ class VariableLengthBytes(ObjectCodecDTypeV2[np.dtypes.ObjectDType, bytes], HasO
             A NumPy data type object representing variable-length bytes.
         """
         return self.dtype_cls()
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of VariableLengthBytes from Zarr V3-flavored JSON.
-
-        In addition to the canonical ``variable_length_bytes`` name, the alias ``"bytes"`` is
-        accepted.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to parse.
-
-        Returns
-        -------
-        VariableLengthBytes
-            An instance of VariableLengthBytes.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input data is not a valid representation of this class.
-        """
-
-        if data in (cls._zarr_v3_name, "bytes"):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
 
     def _to_json_v3(self) -> Literal["variable_length_bytes"]:
         v3_unstable_dtype_warning(self)
