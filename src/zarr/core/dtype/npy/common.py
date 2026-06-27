@@ -70,6 +70,29 @@ class NumpyNativeDTypeV2[DType: TBaseDType, Scalar: TBaseScalar](ZDType[DType, S
         return {"name": self.to_native_dtype().str, "object_codec_id": None}
 
 
+class ObjectCodecDTypeV2[DType: TBaseDType, Scalar: TBaseScalar](ZDType[DType, Scalar]):
+    """
+    Mixin for parameter-free data types whose Zarr V2 representation is the NumPy "object" type
+    string ``"|O"`` together with an ``object_codec_id`` identifying the codec used to encode
+    values (e.g. ``"vlen-utf8"``). Subclasses must define ``object_codec_id``.
+    """
+
+    @classmethod
+    def _from_json_v2(cls, data: DTypeJSON) -> Self:
+        if (
+            check_dtype_spec_v2(data)
+            and data["name"] == "|O"
+            and data["object_codec_id"] == cls.object_codec_id
+        ):
+            return cls()
+        raise DataTypeValidationError(
+            f"Invalid Zarr V2 JSON representation of {cls.__name__}: {data!r}"
+        )
+
+    def _to_json_v2(self) -> DTypeSpec_V2:
+        return {"name": "|O", "object_codec_id": self.object_codec_id}
+
+
 IntLike = SupportsInt | SupportsIndex | bytes | str
 FloatLike = SupportsIndex | SupportsFloat | bytes | str
 ComplexLike = SupportsFloat | SupportsIndex | SupportsComplex | bytes | str | None

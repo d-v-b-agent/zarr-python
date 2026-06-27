@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import base64
-import re
 from dataclasses import dataclass
-from typing import ClassVar, Literal, Self, TypedDict, TypeGuard, cast, overload
+from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypedDict, TypeGuard, cast
 
 import numpy as np
 
@@ -14,12 +13,17 @@ from zarr.core.dtype.common import (
     HasItemSize,
     HasLength,
     HasObjectCodec,
-    check_dtype_spec_v2,
     v3_unstable_dtype_warning,
 )
-from zarr.core.dtype.npy.common import check_json_str
-from zarr.core.dtype.wrapper import TBaseDType, ZDType
+from zarr.core.dtype.npy.common import (
+    NumpyNativeDTypeV2,
+    ObjectCodecDTypeV2,
+    check_json_str,
+)
 from zarr.errors import DataTypeValidationError
+
+if TYPE_CHECKING:
+    from zarr.core.dtype.wrapper import TBaseDType
 
 BytesLike = np.bytes_ | str | bytes | int
 
@@ -166,7 +170,9 @@ class VariableLengthBytesJSON_V2(DTypeConfig_V2[Literal["|O"], Literal["vlen-byt
 
 
 @dataclass(frozen=True, kw_only=True)
-class NullTerminatedBytes(ZDType[np.dtypes.BytesDType[int], np.bytes_], HasLength, HasItemSize):
+class NullTerminatedBytes(
+    NumpyNativeDTypeV2[np.dtypes.BytesDType[int], np.bytes_], HasLength, HasItemSize
+):
     """
     A Zarr data type for arrays containing fixed-length null-terminated byte sequences.
 
@@ -248,32 +254,6 @@ class NullTerminatedBytes(ZDType[np.dtypes.BytesDType[int], np.bytes_], HasLengt
         return self.dtype_cls(self.length)
 
     @classmethod
-    def _check_json_v2(cls, data: DTypeJSON) -> TypeGuard[NullterminatedBytesJSON_V2]:
-        """
-        Check that the input is a valid JSON representation of NullTerminatedBytes in Zarr V2.
-
-        The input data must be a mapping that contains a "name" key that matches the pattern
-        "|S<number>" and an "object_codec_id" key that is None.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to check.
-
-        Returns
-        -------
-        bool
-            True if the input data is a valid representation, False otherwise.
-        """
-
-        return (
-            check_dtype_spec_v2(data)
-            and isinstance(data["name"], str)
-            and re.match(r"^\|S\d+$", data["name"]) is not None
-            and data["object_codec_id"] is None
-        )
-
-    @classmethod
     def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[NullTerminatedBytesJSON_V3]:
         """
         Check that the input is a valid JSON representation of this class in Zarr V3.
@@ -297,37 +277,6 @@ class NullTerminatedBytes(ZDType[np.dtypes.BytesDType[int], np.bytes_], HasLengt
             and "length_bytes" in data["configuration"]
             and isinstance(data["configuration"]["length_bytes"], int)
         )
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this class from Zarr V2-flavored JSON.
-
-        This method checks if the input data is a valid representation of
-        this class in Zarr V2. If so, it returns a new instance of
-        this class with a ``length`` as specified in the input data.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to parse.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input data is not a valid representation of this class.
-        """
-
-        if cls._check_json_v2(data):
-            name = data["name"]
-            return cls(length=int(name[2:]))
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected a string like '|S1', '|S2', etc"
-        raise DataTypeValidationError(msg)
 
     @classmethod
     def _from_json_v3(cls, data: DTypeJSON) -> Self:
@@ -358,37 +307,12 @@ class NullTerminatedBytes(ZDType[np.dtypes.BytesDType[int], np.bytes_], HasLengt
         msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
         raise DataTypeValidationError(msg)
 
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> NullterminatedBytesJSON_V2: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> NullTerminatedBytesJSON_V3: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[str, None] | NullTerminatedBytesJSON_V3:
-        """
-        Generate a JSON representation of this data type.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The zarr format version.
-
-        Returns
-        -------
-        NullterminatedBytesJSON_V2 | NullTerminatedBytesJSON_V3
-            The JSON-serializable representation of the data type
-        """
-        if zarr_format == 2:
-            return {"name": self.to_native_dtype().str, "object_codec_id": None}
-        elif zarr_format == 3:
-            v3_unstable_dtype_warning(self)
-            return {
-                "name": self._zarr_v3_name,
-                "configuration": {"length_bytes": self.length},
-            }
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
+    def _to_json_v3(self) -> NullTerminatedBytesJSON_V3:
+        v3_unstable_dtype_warning(self)
+        return {
+            "name": self._zarr_v3_name,
+            "configuration": {"length_bytes": self.length},
+        }
 
     def _check_scalar(self, data: object) -> TypeGuard[BytesLike]:
         """
@@ -542,7 +466,7 @@ class NullTerminatedBytes(ZDType[np.dtypes.BytesDType[int], np.bytes_], HasLengt
 
 
 @dataclass(frozen=True, kw_only=True)
-class RawBytes(ZDType[np.dtypes.VoidDType[int], np.void], HasLength, HasItemSize):
+class RawBytes(NumpyNativeDTypeV2[np.dtypes.VoidDType[int], np.void], HasLength, HasItemSize):
     """
     A Zarr data type for arrays containing fixed-length sequences of raw bytes.
 
@@ -654,28 +578,6 @@ class RawBytes(ZDType[np.dtypes.VoidDType[int], np.void], HasLength, HasItemSize
         return cast("np.dtypes.VoidDType[int]", np.dtype(f"V{self.length}"))
 
     @classmethod
-    def _check_json_v2(cls, data: DTypeJSON) -> TypeGuard[RawBytesJSON_V2]:
-        """
-        Check that the input is a valid representation of this class in Zarr V2.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to check.
-
-        Returns
-        -------
-        True if the input is a valid representation of this class in Zarr V3, False otherwise.
-
-        """
-        return (
-            check_dtype_spec_v2(data)
-            and isinstance(data["name"], str)
-            and re.match(r"^\|V\d+$", data["name"]) is not None
-            and data["object_codec_id"] is None
-        )
-
-    @classmethod
     def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[RawBytesJSON_V3]:
         """
         Check that the input is a valid JSON representation of this class in Zarr V3.
@@ -699,36 +601,6 @@ class RawBytes(ZDType[np.dtypes.VoidDType[int], np.void], HasLength, HasItemSize
             and set(data["configuration"].keys()) == {"length_bytes"}
             and isinstance(data["configuration"]["length_bytes"], int)
         )
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of RawBytes from Zarr V2-flavored JSON.
-
-        This method checks if the input data is a valid representation of
-        RawBytes in Zarr V2. If so, it returns a new instance of
-        RawBytes with a ``length`` as specified in the input data.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to parse.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input data is not a valid representation of this class.
-        """
-        if cls._check_json_v2(data):
-            name = data["name"]
-            return cls(length=int(name[2:]))
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected a string like '|V1', '|V2', etc"
-        raise DataTypeValidationError(msg)
 
     @classmethod
     def _from_json_v3(cls, data: DTypeJSON) -> Self:
@@ -759,32 +631,9 @@ class RawBytes(ZDType[np.dtypes.VoidDType[int], np.void], HasLength, HasItemSize
         msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
         raise DataTypeValidationError(msg)
 
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> RawBytesJSON_V2: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> RawBytesJSON_V3: ...
-
-    def to_json(self, zarr_format: ZarrFormat) -> RawBytesJSON_V2 | RawBytesJSON_V3:
-        """
-        Generate a JSON representation of this data type.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The zarr format version.
-
-        Returns
-        -------
-        RawBytesJSON_V2 | RawBytesJSON_V3
-            The JSON-serializable representation of the data type.
-        """
-        if zarr_format == 2:
-            return {"name": self.to_native_dtype().str, "object_codec_id": None}
-        elif zarr_format == 3:
-            v3_unstable_dtype_warning(self)
-            return {"name": self._zarr_v3_name, "configuration": {"length_bytes": self.length}}
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
+    def _to_json_v3(self) -> RawBytesJSON_V3:
+        v3_unstable_dtype_warning(self)
+        return {"name": self._zarr_v3_name, "configuration": {"length_bytes": self.length}}
 
     def _check_scalar(self, data: object) -> TypeGuard[np.bytes_ | str | bytes | np.void]:
         """
@@ -936,7 +785,7 @@ class RawBytes(ZDType[np.dtypes.VoidDType[int], np.void], HasLength, HasItemSize
 
 
 @dataclass(frozen=True, kw_only=True)
-class VariableLengthBytes(ZDType[np.dtypes.ObjectDType, bytes], HasObjectCodec):
+class VariableLengthBytes(ObjectCodecDTypeV2[np.dtypes.ObjectDType, bytes], HasObjectCodec):
     """
     A Zarr data type for arrays containing variable-length sequences of bytes.
 
@@ -1003,88 +852,12 @@ class VariableLengthBytes(ZDType[np.dtypes.ObjectDType, bytes], HasObjectCodec):
         return self.dtype_cls()
 
     @classmethod
-    def _check_json_v2(
-        cls,
-        data: DTypeJSON,
-    ) -> TypeGuard[VariableLengthBytesJSON_V2]:
-        """
-        Check that the input is a valid JSON representation of a NumPy O dtype, and that the
-        object codec id is appropriate for variable-length bytes strings.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to check.
-
-        Returns
-        -------
-        True if the input is a valid representation of this class in Zarr V2, False
-        otherwise.
-        """
-        # Check that the input is a valid JSON representation of a Zarr v2 data type spec.
-        if not check_dtype_spec_v2(data):
-            return False
-
-        # Check that the object codec id is appropriate for variable-length bytes strings.
-        if data["name"] != "|O":
-            return False
-        return data["object_codec_id"] == cls.object_codec_id
-
-    @classmethod
-    def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[Literal["variable_length_bytes"]]:
-        """
-        Check that the input is a valid JSON representation of this class in Zarr V3.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to check.
-
-        Returns
-        -------
-        TypeGuard[Literal["variable_length_bytes"]]
-            True if the input is a valid representation of this class in Zarr V3, False otherwise.
-        """
-
-        return data in (cls._zarr_v3_name, "bytes")
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this VariableLengthBytes from Zarr V2-flavored JSON.
-
-        This method checks if the input data is a valid representation of this class
-        in Zarr V2. If so, it returns a new instance this class.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to parse.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input data is not a valid representation of this class class.
-        """
-
-        if cls._check_json_v2(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string '|O' and an object_codec_id of {cls.object_codec_id}"
-        raise DataTypeValidationError(msg)
-
-    @classmethod
     def _from_json_v3(cls, data: DTypeJSON) -> Self:
         """
         Create an instance of VariableLengthBytes from Zarr V3-flavored JSON.
 
-        This method checks if the input data is a valid representation of
-        VariableLengthBytes in Zarr V3. If so, it returns a new instance of
-        VariableLengthBytes.
+        In addition to the canonical ``variable_length_bytes`` name, the alias ``"bytes"`` is
+        accepted.
 
         Parameters
         ----------
@@ -1102,47 +875,14 @@ class VariableLengthBytes(ZDType[np.dtypes.ObjectDType, bytes], HasObjectCodec):
             If the input data is not a valid representation of this class.
         """
 
-        if cls._check_json_v3(data):
+        if data in (cls._zarr_v3_name, "bytes"):
             return cls()
         msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
         raise DataTypeValidationError(msg)
 
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> VariableLengthBytesJSON_V2: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["variable_length_bytes"]: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> VariableLengthBytesJSON_V2 | Literal["variable_length_bytes"]:
-        """
-        Convert the variable-length bytes data type to a JSON-serializable form.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The zarr format version. Accepted values are 2 and 3.
-
-        Returns
-        -------
-        ``DTypeConfig_V2[Literal["|O"], Literal["vlen-bytes"]] | Literal["variable_length_bytes"]``
-            The JSON-serializable representation of the variable-length bytes data type.
-            For zarr_format 2, returns a dictionary with "name" and "object_codec_id".
-            For zarr_format 3, returns a string identifier "variable_length_bytes".
-
-        Raises
-        ------
-        ValueError
-            If zarr_format is not 2 or 3.
-        """
-
-        if zarr_format == 2:
-            return {"name": "|O", "object_codec_id": self.object_codec_id}
-        elif zarr_format == 3:
-            v3_unstable_dtype_warning(self)
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
+    def _to_json_v3(self) -> Literal["variable_length_bytes"]:
+        v3_unstable_dtype_warning(self)
+        return self._zarr_v3_name
 
     def default_scalar(self) -> bytes:
         """
