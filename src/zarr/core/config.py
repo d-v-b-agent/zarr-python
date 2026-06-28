@@ -93,6 +93,11 @@ config = Config(
     defaults=[
         {
             "default_zarr_format": 3,
+            # How to interpret data type metadata. "compatible" makes a best-effort attempt to
+            # read wrong-but-parsable data type metadata (e.g. a Zarr V2 ``">u1"`` typestring,
+            # which NumPy accepts but normalizes to ``"|u1"``). "strict" accepts only
+            # spec-compliant, canonical data type metadata.
+            "data_type_resolution": "compatible",
             "array": {
                 "order": "C",
                 "write_empty_chunks": False,

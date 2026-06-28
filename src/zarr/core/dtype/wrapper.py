@@ -40,6 +40,8 @@ from zarr.core.dtype.common import check_dtype_spec_v2
 from zarr.errors import DataTypeValidationError
 
 if TYPE_CHECKING:
+    import re
+
     from zarr.core.common import JSON, ZarrFormat
     from zarr.core.dtype.common import DTypeJSON, DTypeSpec_V2, DTypeSpec_V3
 
@@ -73,6 +75,11 @@ class ZDType[DType: TBaseDType, Scalar: TBaseScalar](ABC):
     # ``_zarr_v3_name`` is always what gets written out; aliases are input-only. Most data types
     # have no aliases.
     _aliases: ClassVar[tuple[str, ...]] = ()
+    # A pattern for *parametric* Zarr V3 names that encode a parameter in the name itself rather
+    # than a fixed string or alias (e.g. the raw data type's ``r<N>``, where N is a bit count).
+    # Used during data type resolution to map such a name to this data type. Most data types have
+    # no parametric name (None).
+    _zarr_v3_name_pattern: ClassVar[re.Pattern[str] | None] = None
     # For data types backed by the NumPy object dtype in Zarr V2 (e.g. variable-length strings),
     # this is the id of the object codec used to encode values, e.g. "vlen-utf8". For all other
     # data types it is None. It is used by the default Zarr V2 (de)serialization below.

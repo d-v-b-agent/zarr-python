@@ -517,6 +517,8 @@ class RawBytes(NumpyNativeDTypeV2[np.dtypes.VoidDType[int], np.void], HasLength,
     # so we have to tell mypy to ignore this here
     dtype_cls = np.dtypes.VoidDType  # type: ignore[assignment]
     _zarr_v3_name: ClassVar[Literal["raw_bytes"]] = "raw_bytes"
+    # The Zarr V3 core spec writes raw data types as ``r<N>``; accept that form on input.
+    _zarr_v3_name_pattern: ClassVar[re.Pattern[str] | None] = _RAW_BYTES_SPEC_NAME
 
     def __post_init__(self) -> None:
         """

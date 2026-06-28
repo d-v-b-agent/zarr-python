@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import contextlib
+from collections import defaultdict
+from collections.abc import Mapping
 from importlib.metadata import entry_points as get_entry_points
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -109,6 +111,8 @@ def match_dtype(
     if registry is None:
         registry = data_type_registry
 
+    # The NumPy "Object" dtype is a catch-all that can back many Zarr data types, so it cannot be
+    # uniquely resolved from the native dtype alone.
     if dtype == np.dtype("O"):
         msg = (
             f"Zarr data type resolution from {dtype} failed. "
@@ -120,17 +124,19 @@ def match_dtype(
             "data type, see https://github.com/zarr-developers/zarr-python/issues/3117"
         )
         raise ValueError(msg)
+    # Resolve via an index keyed on the NumPy dtype class rather than scanning every registered
+    # data type. Each class maps to a single data type, except NumPy's VoidDType, which is shared
+    # by the raw-bytes and structured data types (disambiguated by from_native_dtype via .fields).
+    candidates = _native_dtype_index(registry).get(type(dtype), [])
     matched: list[ZDType[TBaseDType, TBaseScalar]] = []
-    for val in registry.values():
-        # DataTypeValidationError means "this dtype doesn't match me", which is
-        # expected and suppressed. Other exceptions (e.g. ValueError for a dtype
-        # that matches the type but has an invalid configuration) are propagated
-        # to the caller.
+    for cls in candidates:
+        # DataTypeValidationError means "this dtype doesn't match me", which is expected and
+        # suppressed. Other exceptions (e.g. ValueError for an unsupported configuration) propagate.
         with contextlib.suppress(DataTypeValidationError):
-            matched.append(val.from_native_dtype(dtype))
+            matched.append(cls.from_native_dtype(dtype))
     if len(matched) == 1:
         return matched[0]
-    elif len(matched) > 1:
+    if len(matched) > 1:
         msg = (
             f"Zarr data type resolution from {dtype} failed. "
             f"Multiple data type wrappers found that match dtype '{dtype}': {matched}. "
@@ -147,6 +153,15 @@ def match_json(
 ) -> ZDType[TBaseDType, TBaseScalar]:
     """
     Match a JSON representation of a data type to a registered ZDType.
+
+    Resolution normalizes the input to a data type *name* and looks that name up, rather than
+    trying every registered data type in turn:
+
+    - Zarr V3: the canonical name, an alias, or a parametric name (e.g. raw ``r<N>``) is mapped
+      directly to its data type.
+    - Zarr V2: object-codec-backed types are identified by their ``object_codec_id``; everything
+      else is resolved through the native NumPy dtype (which also accepts wrong-but-parsable
+      type strings such as ``">u1"`` unless the ``data_type_resolution`` config is ``"strict"``).
 
     Parameters
     ----------
@@ -167,10 +182,119 @@ def match_json(
     """
     if registry is None:
         registry = data_type_registry
+    if zarr_format == 2:
+        return _match_json_v2(data, registry)
+    if zarr_format == 3:
+        return _match_json_v3(data, registry)
+    raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
 
-    for val in registry.values():
+
+def _no_match(data: object) -> ValueError:
+    return ValueError(f"No Zarr data type found that matches {data!r}")
+
+
+def _native_dtype_index(
+    registry: DataTypeRegistry,
+) -> dict[type[TBaseDType], list[type[ZDType[TBaseDType, TBaseScalar]]]]:
+    """
+    Index a registry by the NumPy dtype class that each data type wraps. The index is small and
+    cheap to build, and is rebuilt per call so the registry itself stays a plain mapping.
+    """
+    index: dict[type[TBaseDType], list[type[ZDType[TBaseDType, TBaseScalar]]]] = defaultdict(list)
+    for cls in registry.values():
+        index[cls.dtype_cls].append(cls)
+    return index
+
+
+def _resolve_v3_name(
+    name: str, registry: DataTypeRegistry
+) -> type[ZDType[TBaseDType, TBaseScalar]] | None:
+    """Resolve a Zarr V3 data type name (canonical, alias, or parametric) to its data type."""
+    if name in registry:
+        return registry[name]
+    for cls in registry.values():
+        if name in cls._aliases:
+            return cls
+        pattern = cls._zarr_v3_name_pattern
+        if pattern is not None and pattern.match(name):
+            return cls
+    return None
+
+
+def _match_json_v3(
+    data: DTypeJSON, registry: DataTypeRegistry
+) -> ZDType[TBaseDType, TBaseScalar]:
+    if isinstance(data, str):
+        name: object = data
+    elif isinstance(data, Mapping) and "name" in data:
+        name = data["name"]
+    else:
+        name = None
+    if isinstance(name, str):
+        cls = _resolve_v3_name(name, registry)
+        if cls is not None:
+            with contextlib.suppress(DataTypeValidationError):
+                return cls.from_json(data, zarr_format=3)
+    raise _no_match(data)
+
+
+def _match_json_v2(
+    data: DTypeJSON, registry: DataTypeRegistry
+) -> ZDType[TBaseDType, TBaseScalar]:
+    if not (isinstance(data, Mapping) and "name" in data and "object_codec_id" in data):
+        raise _no_match(data)
+    name = data["name"]
+    object_codec_id = data["object_codec_id"]
+    if object_codec_id is not None:
+        # Object-codec-backed data types (variable-length strings/bytes) are identified by the
+        # object codec id rather than the (always "|O") name.
+        for cls in registry.values():
+            if cls.object_codec_id == object_codec_id:
+                with contextlib.suppress(DataTypeValidationError):
+                    return cls.from_json(data, zarr_format=2)
+        raise _no_match(data)
+    if isinstance(name, str):
+        # First try interpreting the name as a NumPy type string (the usual Zarr V2 case). This
+        # also accepts wrong-but-parsable spellings (e.g. ">u1", which NumPy normalizes to "|u1");
+        # in strict mode such non-canonical names are rejected.
+        native_dtype: TBaseDType | None
         try:
-            return val.from_json(data, zarr_format=zarr_format)
-        except DataTypeValidationError:
-            pass
-    raise ValueError(f"No Zarr data type found that matches {data!r}")
+            native_dtype = np.dtype(name)
+        except TypeError:
+            native_dtype = None
+        if native_dtype is not None:
+            try:
+                zdtype = match_dtype(native_dtype, registry=registry)
+            except ValueError:
+                zdtype = None
+            if zdtype is not None:
+                if _resolution_mode() == "strict":
+                    canonical = zdtype.to_json(zarr_format=2)["name"]
+                    if name != canonical:
+                        raise ValueError(
+                            f"The Zarr V2 data type name {name!r} is not spec-compliant; the "
+                            f"canonical name for this data type is {canonical!r}. Set the "
+                            "'data_type_resolution' config option to 'compatible' to read it anyway."
+                        )
+                return zdtype
+        # Fall back to interpreting the name as a registered data type name. This covers data types
+        # (e.g. parameter-free custom data types) whose Zarr V2 name is their registered name rather
+        # than a NumPy type string.
+        named_cls = _resolve_v3_name(name, registry)
+        if named_cls is not None:
+            with contextlib.suppress(DataTypeValidationError):
+                return named_cls.from_json(data, zarr_format=2)
+        raise _no_match(data)
+    # Otherwise the name is a structured data type descriptor (a sequence of fields), which the
+    # raw-bytes / structured data types (NumPy VoidDType) know how to parse.
+    for cls in _native_dtype_index(registry).get(cast("type[TBaseDType]", np.dtypes.VoidDType), []):
+        with contextlib.suppress(DataTypeValidationError):
+            return cls.from_json(data, zarr_format=2)
+    raise _no_match(data)
+
+
+def _resolution_mode() -> str:
+    """The configured data type resolution mode: ``"strict"`` or ``"compatible"``."""
+    from zarr.core.config import config
+
+    return str(config.get("data_type_resolution"))

@@ -23,8 +23,10 @@ from zarr.core.dtype.common import unpack_dtype_json
 from zarr.dtype import (  # type: ignore[attr-defined]
     Bool,
     FixedLengthUTF32,
+    Int16,
     RawBytes,
     Struct,
+    UInt8,
     VariableLengthBytes,
     VariableLengthUTF8,
     ZDType,
@@ -290,3 +292,35 @@ def test_raw_bytes_v3_spec_name_invalid(bad_name: str) -> None:
     """Raw spec names with a non-positive or non-multiple-of-8 bit count do not resolve."""
     with pytest.raises(ValueError, match="No Zarr data type found"):
         get_data_type_from_json(bad_name, zarr_format=3)
+
+
+@pytest.mark.parametrize("mode", ["strict", "compatible"])
+def test_v2_wrong_but_parsable_typestring(mode: str) -> None:
+    """
+    A wrong-but-parsable Zarr V2 type string (here ``">u1"``, which NumPy accepts but normalizes
+    to ``"|u1"``) is interpreted in compatibility mode and rejected in strict mode.
+    """
+    from zarr.core.config import config
+
+    data = {"name": ">u1", "object_codec_id": None}
+    with config.set({"data_type_resolution": mode}):
+        if mode == "compatible":
+            assert isinstance(get_data_type_from_json(data, zarr_format=2), UInt8)
+        else:
+            with pytest.raises(ValueError, match="not spec-compliant"):
+                get_data_type_from_json(data, zarr_format=2)
+
+
+@pytest.mark.parametrize("mode", ["strict", "compatible"])
+def test_v2_canonical_typestring_both_modes(mode: str) -> None:
+    """Canonical Zarr V2 type strings resolve in both modes, including legitimate byte order."""
+    from zarr.core.config import config
+
+    with config.set({"data_type_resolution": mode}):
+        assert isinstance(
+            get_data_type_from_json({"name": "|u1", "object_codec_id": None}, zarr_format=2), UInt8
+        )
+        # A byte-order prefix on a multibyte type is canonical, not "wrong-but-parsable".
+        assert isinstance(
+            get_data_type_from_json({"name": ">i2", "object_codec_id": None}, zarr_format=2), Int16
+        )
