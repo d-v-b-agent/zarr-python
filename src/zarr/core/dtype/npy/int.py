@@ -9,30 +9,27 @@ from typing import (
     SupportsIndex,
     SupportsInt,
     TypeGuard,
-    overload,
 )
 
 import numpy as np
 
 from zarr.core.dtype.common import (
-    DTypeConfig_V2,
-    DTypeJSON,
     HasEndianness,
     HasItemSize,
-    check_dtype_spec_v2,
 )
 from zarr.core.dtype.npy.common import (
+    NumpyNativeDTypeV2,
     check_json_int,
     check_json_intish_float,
     check_json_intish_str,
     endianness_to_numpy_str,
     get_endianness_from_numpy_dtype,
 )
-from zarr.core.dtype.wrapper import TBaseDType, ZDType
 from zarr.errors import DataTypeValidationError
 
 if TYPE_CHECKING:
     from zarr.core.common import JSON, ZarrFormat
+    from zarr.core.dtype.wrapper import TBaseDType
 
 _NumpyIntDType = (
     np.dtypes.Int8DType
@@ -55,60 +52,13 @@ IntLike = SupportsInt | SupportsIndex | bytes | str
 class BaseInt[
     DType: _NumpyIntDType,
     Scalar: np.int8 | np.int16 | np.int32 | np.int64 | np.uint8 | np.uint16 | np.uint32 | np.uint64,
-](ZDType[DType, Scalar], HasItemSize):
+](NumpyNativeDTypeV2[DType, Scalar], HasItemSize):
     """
     A base class for integer data types in Zarr.
 
     This class provides methods for serialization and deserialization of integer types
     in both Zarr v2 and v3 formats, as well as methods for checking and casting scalars.
     """
-
-    _zarr_v2_names: ClassVar[tuple[str, ...]]
-
-    @classmethod
-    def _check_json_v2(cls, data: object) -> TypeGuard[DTypeConfig_V2[str, None]]:
-        """
-        Check that the input is a valid JSON representation of this integer data type in Zarr V2.
-
-        This method verifies that the provided data matches the expected Zarr V2 representation
-        for this data type. The input data must be a mapping that contains a "name" key that is
-        one of the strings from cls._zarr_v2_names and an "object_codec_id" key that is None.
-
-        Parameters
-        ----------
-        data : object
-            The JSON data to check.
-
-        Returns
-        -------
-        TypeGuard[DTypeConfig_V2[str, None]]
-            True if the input is a valid representation of this class in Zarr V2,
-            False otherwise.
-        """
-
-        return (
-            check_dtype_spec_v2(data)
-            and data["name"] in cls._zarr_v2_names
-            and data["object_codec_id"] is None
-        )
-
-    @classmethod
-    def _check_json_v3(cls, data: object) -> TypeGuard[str]:
-        """
-        Check that the input is a valid JSON representation of this class in Zarr V3.
-
-        Parameters
-        ----------
-        data : object
-            The JSON data to check.
-
-        Returns
-        -------
-        TypeGuard[str]
-            True if the input is a valid representation of this class in Zarr v3,
-            False otherwise.
-        """
-        return data == cls._zarr_v3_name
 
     def _check_scalar(self, data: object) -> TypeGuard[IntLike]:
         """
@@ -259,7 +209,6 @@ class Int8(BaseInt[np.dtypes.Int8DType, np.int8]):
 
     dtype_cls = np.dtypes.Int8DType
     _zarr_v3_name: ClassVar[Literal["int8"]] = "int8"
-    _zarr_v2_names: ClassVar[tuple[Literal["|i1"]]] = ("|i1",)
 
     @classmethod
     def from_native_dtype(cls, dtype: TBaseDType) -> Self:
@@ -298,89 +247,6 @@ class Int8(BaseInt[np.dtypes.Int8DType, np.int8]):
         """
         return self.dtype_cls()
 
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an Int8 from Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class Int8.
-        """
-        if cls._check_json_v2(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v2_names[0]!r}"
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an Int8 from Zarr V3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class Int8.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[Literal["|i1"], None]: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["int8"]: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[Literal["|i1"], None] | Literal["int8"]:
-        """
-        Convert the data type to a JSON-serializable form.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version.
-
-        Returns
-        -------
-        ``DTypeConfig_V2[Literal["|i1"], None] | Literal["int8"]``
-            The JSON-serializable representation of the data type.
-
-        Raises
-        ------
-        ValueError
-            If the zarr_format is not 2 or 3.
-        """
-        if zarr_format == 2:
-            return {"name": self._zarr_v2_names[0], "object_codec_id": None}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
-
     @property
     def item_size(self) -> int:
         """
@@ -415,7 +281,6 @@ class UInt8(BaseInt[np.dtypes.UInt8DType, np.uint8]):
 
     dtype_cls = np.dtypes.UInt8DType
     _zarr_v3_name: ClassVar[Literal["uint8"]] = "uint8"
-    _zarr_v2_names: ClassVar[tuple[Literal["|u1"]]] = ("|u1",)
 
     @classmethod
     def from_native_dtype(cls, dtype: TBaseDType) -> Self:
@@ -439,93 +304,6 @@ class UInt8(BaseInt[np.dtypes.UInt8DType, np.uint8]):
         """
 
         return self.dtype_cls()
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-
-        if cls._check_json_v2(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v2_names[0]!r}"
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[Literal["|u1"], None]: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["uint8"]: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[Literal["|u1"], None] | Literal["uint8"]:
-        """
-        Convert the data type to a JSON-serializable form.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version. Supported values are 2 and 3.
-
-        Returns
-        -------
-        ``DTypeConfig_V2[Literal["|u1"], None] | Literal["uint8"]``
-            The JSON-serializable representation of the data type.
-
-        Raises
-        ------
-        ValueError
-            If `zarr_format` is not 2 or 3.
-        """
-        if zarr_format == 2:
-            # For Zarr format version 2, return a dictionary with the name and object codec ID.
-            return {"name": self._zarr_v2_names[0], "object_codec_id": None}
-        elif zarr_format == 3:
-            # For Zarr format version 3, return the v3 name as a string.
-            return self._zarr_v3_name
-        # Raise an error if the zarr_format is neither 2 nor 3.
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
 
     @property
     def item_size(self) -> int:
@@ -562,7 +340,6 @@ class Int16(BaseInt[np.dtypes.Int16DType, np.int16], HasEndianness):
 
     dtype_cls = np.dtypes.Int16DType
     _zarr_v3_name: ClassVar[Literal["int16"]] = "int16"
-    _zarr_v2_names: ClassVar[tuple[Literal[">i2"], Literal["<i2"]]] = (">i2", "<i2")
 
     @classmethod
     def from_native_dtype(cls, dtype: TBaseDType) -> Self:
@@ -603,93 +380,6 @@ class Int16(BaseInt[np.dtypes.Int16DType, np.int16], HasEndianness):
         # numpy 2.x stub: newbyteorder widens to base dtype, runtime preserves the concrete subclass
         return self.dtype_cls().newbyteorder(byte_order)  # type: ignore[return-value]
 
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-        if cls._check_json_v2(data):
-            # Going via NumPy ensures that we get the endianness correct without
-            # annoying string parsing.
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected one of the strings {cls._zarr_v2_names!r}."
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[Literal[">i2", "<i2"], None]: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["int16"]: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[Literal[">i2", "<i2"], None] | Literal["int16"]:
-        """
-        Serialize this ZDType to v2- or v3-flavored JSON
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version (2 or 3).
-
-        Returns
-        -------
-        DTypeConfig_V2[Literal[">i2", "<i2"], None] or Literal["int16"]
-            The JSON representation of the Int16 instance.
-
-        Raises
-        ------
-        ValueError
-            If the zarr_format is not 2 or 3.
-        """
-        if zarr_format == 2:
-            name = self.to_native_dtype().str
-            return {"name": name, "object_codec_id": None}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
-
     @property
     def item_size(self) -> int:
         """
@@ -725,7 +415,6 @@ class UInt16(BaseInt[np.dtypes.UInt16DType, np.uint16], HasEndianness):
 
     dtype_cls = np.dtypes.UInt16DType
     _zarr_v3_name: ClassVar[Literal["uint16"]] = "uint16"
-    _zarr_v2_names: ClassVar[tuple[Literal[">u2"], Literal["<u2"]]] = (">u2", "<u2")
 
     @classmethod
     def from_native_dtype(cls, dtype: TBaseDType) -> Self:
@@ -766,93 +455,6 @@ class UInt16(BaseInt[np.dtypes.UInt16DType, np.uint16], HasEndianness):
         # numpy 2.x stub: newbyteorder widens to base dtype, runtime preserves the concrete subclass
         return self.dtype_cls().newbyteorder(byte_order)  # type: ignore[return-value]
 
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-        if cls._check_json_v2(data):
-            # Going via NumPy ensures that we get the endianness correct without
-            # annoying string parsing.
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = f"Invalid JSON representation of UInt16. Got {data!r}, expected one of the strings {cls._zarr_v2_names}."
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of UInt16. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[Literal[">u2", "<u2"], None]: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["uint16"]: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[Literal[">u2", "<u2"], None] | Literal["uint16"]:
-        """
-        Serialize this ZDType to v2- or v3-flavored JSON
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version (2 or 3).
-
-        Returns
-        -------
-        DTypeConfig_V2[Literal[">u2", "<u2"], None] or Literal["uint16"]
-            The JSON representation of the UInt16 instance.
-
-        Raises
-        ------
-        ValueError
-            If the zarr_format is not 2 or 3.
-        """
-        if zarr_format == 2:
-            name = self.to_native_dtype().str
-            return {"name": name, "object_codec_id": None}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
-
     @property
     def item_size(self) -> int:
         """
@@ -888,7 +490,6 @@ class Int32(BaseInt[np.dtypes.Int32DType, np.int32], HasEndianness):
 
     dtype_cls = np.dtypes.Int32DType
     _zarr_v3_name: ClassVar[Literal["int32"]] = "int32"
-    _zarr_v2_names: ClassVar[tuple[Literal[">i4"], Literal["<i4"]]] = (">i4", "<i4")
 
     @classmethod
     def _check_native_dtype(cls: type[Self], dtype: TBaseDType) -> TypeGuard[np.dtypes.Int32DType]:
@@ -950,93 +551,6 @@ class Int32(BaseInt[np.dtypes.Int32DType, np.int32], HasEndianness):
         # numpy 2.x stub: newbyteorder widens to base dtype, runtime preserves the concrete subclass
         return self.dtype_cls().newbyteorder(byte_order)  # type: ignore[return-value]
 
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an Int32 from Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class Int32.
-        """
-        if cls._check_json_v2(data):
-            # Going via NumPy ensures that we get the endianness correct without
-            # annoying string parsing.
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected one of the strings {cls._zarr_v2_names!r}."
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an Int32 from Zarr V3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class Int32.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[Literal[">i4", "<i4"], None]: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["int32"]: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[Literal[">i4", "<i4"], None] | Literal["int32"]:
-        """
-        Serialize this ZDType to v2- or v3-flavored JSON
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version (2 or 3).
-
-        Returns
-        -------
-        DTypeConfig_V2[Literal[">i4", "<i4"], None] or Literal["int32"]
-            The JSON representation of the Int32 instance.
-
-        Raises
-        ------
-        ValueError
-            If the zarr_format is not 2 or 3.
-        """
-        if zarr_format == 2:
-            name = self.to_native_dtype().str
-            return {"name": name, "object_codec_id": None}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
-
     @property
     def item_size(self) -> int:
         """
@@ -1072,7 +586,6 @@ class UInt32(BaseInt[np.dtypes.UInt32DType, np.uint32], HasEndianness):
 
     dtype_cls = np.dtypes.UInt32DType
     _zarr_v3_name: ClassVar[Literal["uint32"]] = "uint32"
-    _zarr_v2_names: ClassVar[tuple[Literal[">u4"], Literal["<u4"]]] = (">u4", "<u4")
 
     @classmethod
     def _check_native_dtype(cls: type[Self], dtype: TBaseDType) -> TypeGuard[np.dtypes.UInt32DType]:
@@ -1136,88 +649,6 @@ class UInt32(BaseInt[np.dtypes.UInt32DType, np.uint32], HasEndianness):
         # numpy 2.x stub: newbyteorder widens to base dtype, runtime preserves the concrete subclass
         return self.dtype_cls().newbyteorder(byte_order)  # type: ignore[return-value]
 
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class 32-bit unsigned
-            integer.
-        """
-        if cls._check_json_v2(data):
-            # Going via NumPy ensures that we get the endianness correct without
-            # annoying string parsing.
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected one of the strings {cls._zarr_v2_names}."
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class 32-bit unsigned
-            integer.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[Literal[">u4", "<u4"], None]: ...
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["uint32"]: ...
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[Literal[">u4", "<u4"], None] | Literal["uint32"]:
-        """
-        Convert the data type to a JSON-serializable form.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version.
-
-        Returns
-        -------
-        DTypeConfig_V2[Literal[">u4", "<u4"], None] | Literal["uint32"]
-            The JSON-serializable representation of the data type
-        """
-        if zarr_format == 2:
-            name = self.to_native_dtype().str
-            return {"name": name, "object_codec_id": None}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")
-
     @property
     def item_size(self) -> int:
         """
@@ -1253,7 +684,6 @@ class Int64(BaseInt[np.dtypes.Int64DType, np.int64], HasEndianness):
 
     dtype_cls = np.dtypes.Int64DType
     _zarr_v3_name: ClassVar[Literal["int64"]] = "int64"
-    _zarr_v2_names: ClassVar[tuple[Literal[">i8"], Literal["<i8"]]] = (">i8", "<i8")
 
     @classmethod
     def from_native_dtype(cls, dtype: TBaseDType) -> Self:
@@ -1295,88 +725,6 @@ class Int64(BaseInt[np.dtypes.Int64DType, np.int64], HasEndianness):
         # numpy 2.x stub: newbyteorder widens to base dtype, runtime preserves the concrete subclass
         return self.dtype_cls().newbyteorder(byte_order)  # type: ignore[return-value]
 
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class 64-bit signed
-            integer.
-        """
-        if cls._check_json_v2(data):
-            # Going via NumPy ensures that we get the endianness correct without
-            # annoying string parsing.
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected one of the strings {cls._zarr_v2_names}."
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class 64-bit signed
-            integer.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[Literal[">i8", "<i8"], None]: ...
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["int64"]: ...
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[Literal[">i8", "<i8"], None] | Literal["int64"]:
-        """
-        Convert the data type to a JSON-serializable form.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version.
-
-        Returns
-        -------
-        DTypeConfig_V2[Literal[">i8", "<i8"], None] | Literal["int64"]
-            The JSON-serializable representation of the data type.
-        """
-        if zarr_format == 2:
-            name = self.to_native_dtype().str
-            return {"name": name, "object_codec_id": None}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")
-
     @property
     def item_size(self) -> int:
         """
@@ -1412,7 +760,6 @@ class UInt64(BaseInt[np.dtypes.UInt64DType, np.uint64], HasEndianness):
 
     dtype_cls = np.dtypes.UInt64DType
     _zarr_v3_name: ClassVar[Literal["uint64"]] = "uint64"
-    _zarr_v2_names: ClassVar[tuple[Literal[">u8"], Literal["<u8"]]] = (">u8", "<u8")
 
     def to_native_dtype(self) -> np.dtypes.UInt64DType:
         """
@@ -1426,89 +773,6 @@ class UInt64(BaseInt[np.dtypes.UInt64DType, np.uint64], HasEndianness):
         byte_order = endianness_to_numpy_str(self.endianness)
         # numpy 2.x stub: newbyteorder widens to base dtype, runtime preserves the concrete subclass
         return self.dtype_cls().newbyteorder(byte_order)  # type: ignore[return-value]
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class unsigned 64-bit
-            integer.
-        """
-        if cls._check_json_v2(data):
-            # Going via NumPy ensures that we get the endianness correct without
-            # annoying string parsing.
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected one of the strings {cls._zarr_v2_names}."
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from Zarr V3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class unsigned 64-bit
-            integer.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[Literal[">u8", "<u8"], None]: ...
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["uint64"]: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[Literal[">u8", "<u8"], None] | Literal["uint64"]:
-        """
-        Convert the data type to a JSON-serializable form.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version.
-
-        Returns
-        -------
-        DTypeConfig_V2[Literal[">u8", "<u8"], None] | Literal["uint64"]
-            The JSON-serializable representation of the data type.
-        """
-        if zarr_format == 2:
-            name = self.to_native_dtype().str
-            return {"name": name, "object_codec_id": None}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
 
     @classmethod
     def from_native_dtype(cls, dtype: TBaseDType) -> Self:

@@ -10,6 +10,7 @@ from typing import (
     Final,
     Literal,
     NewType,
+    Self,
     SupportsComplex,
     SupportsFloat,
     SupportsIndex,
@@ -25,10 +26,72 @@ from zarr.core.dtype.common import (
     EndiannessStr,
     JSONFloatV2,
     JSONFloatV3,
+    check_dtype_spec_v2,
 )
+from zarr.core.dtype.wrapper import TBaseDType, TBaseScalar, ZDType
+from zarr.errors import DataTypeValidationError
 
 if TYPE_CHECKING:
     from zarr.core.common import JSON, ZarrFormat
+    from zarr.core.dtype.common import DTypeJSON, DTypeSpec_V2
+
+
+class NumpyNativeDTypeV2[DType: TBaseDType, Scalar: TBaseScalar](ZDType[DType, Scalar]):
+    """
+    Mixin for data types whose Zarr V2 representation is just the NumPy type string of the
+    wrapped dtype, e.g. ``"<i2"`` for little-endian int16. Because the NumPy type string fully
+    determines the dtype (including byte order), Zarr V2 (de)serialization can go through NumPy
+    generically, and these data types do not need to enumerate their V2 names or write their own
+    V2 JSON methods.
+    """
+
+    @classmethod
+    def _from_json_v2(cls, data: DTypeJSON) -> Self:
+        # These data types always have a string NumPy type string as their V2 name (a structured
+        # name, which is a sequence, can never match a scalar NumPy-native type).
+        if (
+            check_dtype_spec_v2(data)
+            and isinstance(data["name"], str)
+            and data["object_codec_id"] is None
+        ):
+            try:
+                native_dtype = np.dtype(data["name"])
+            except TypeError:
+                pass
+            else:
+                # from_native_dtype validates the dtype class (and byte order) and raises
+                # DataTypeValidationError if it does not match this data type.
+                return cls.from_native_dtype(native_dtype)
+        raise DataTypeValidationError(
+            f"Invalid Zarr V2 JSON representation of {cls.__name__}: {data!r}"
+        )
+
+    def _to_json_v2(self) -> DTypeSpec_V2:
+        return {"name": self.to_native_dtype().str, "object_codec_id": None}
+
+
+class ObjectCodecDTypeV2[DType: TBaseDType, Scalar: TBaseScalar](ZDType[DType, Scalar]):
+    """
+    Mixin for parameter-free data types whose Zarr V2 representation is the NumPy "object" type
+    string ``"|O"`` together with an ``object_codec_id`` identifying the codec used to encode
+    values (e.g. ``"vlen-utf8"``). Subclasses must define ``object_codec_id``.
+    """
+
+    @classmethod
+    def _from_json_v2(cls, data: DTypeJSON) -> Self:
+        if (
+            check_dtype_spec_v2(data)
+            and data["name"] == "|O"
+            and data["object_codec_id"] == cls.object_codec_id
+        ):
+            return cls()
+        raise DataTypeValidationError(
+            f"Invalid Zarr V2 JSON representation of {cls.__name__}: {data!r}"
+        )
+
+    def _to_json_v2(self) -> DTypeSpec_V2:
+        return {"name": "|O", "object_codec_id": self.object_codec_id}
+
 
 IntLike = SupportsInt | SupportsIndex | bytes | str
 FloatLike = SupportsIndex | SupportsFloat | bytes | str

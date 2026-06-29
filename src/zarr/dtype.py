@@ -43,6 +43,8 @@ from zarr.core.dtype import (
     # so it doesn't show up in the docs
     parse_data_type,  # noqa: F401
     parse_dtype,
+    register_data_type,
+    unregister_data_type,
 )
 from zarr.core.dtype.common import DTypeSpec_V2, check_dtype_spec_v2
 
@@ -90,6 +92,8 @@ __all__ = [
     "check_dtype_spec_v2",
     "data_type_registry",
     "parse_dtype",
+    "register_data_type",
+    "unregister_data_type",
 ]
 
 

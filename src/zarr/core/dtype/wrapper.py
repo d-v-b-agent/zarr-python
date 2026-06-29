@@ -36,7 +36,12 @@ from typing import (
 
 import numpy as np
 
+from zarr.core.dtype.common import check_dtype_spec_v2
+from zarr.errors import DataTypeValidationError
+
 if TYPE_CHECKING:
+    import re
+
     from zarr.core.common import JSON, ZarrFormat
     from zarr.core.dtype.common import DTypeJSON, DTypeSpec_V2, DTypeSpec_V3
 
@@ -65,6 +70,30 @@ class ZDType[DType: TBaseDType, Scalar: TBaseScalar](ABC):
     # this class will create a native data type
     dtype_cls: ClassVar[type[TBaseDType]]
     _zarr_v3_name: ClassVar[str]
+    # Alternative Zarr V3 names that are *accepted* on input (in array metadata or as a
+    # user-provided data type string) in addition to ``_zarr_v3_name``. The canonical
+    # ``_zarr_v3_name`` is always what gets written out; aliases are input-only. Most data types
+    # have no aliases.
+    _aliases: ClassVar[tuple[str, ...]] = ()
+    # A pattern for *parametric* Zarr V3 names that encode a parameter in the name itself rather
+    # than a fixed string or alias (e.g. the raw data type's ``r<N>``, where N is a bit count).
+    # Used during data type resolution to map such a name to this data type. Most data types have
+    # no parametric name (None).
+    _zarr_v3_name_pattern: ClassVar[re.Pattern[str] | None] = None
+    # For data types backed by the NumPy object dtype in Zarr V2 (e.g. variable-length strings),
+    # this is the id of the object codec used to encode values, e.g. "vlen-utf8". For all other
+    # data types it is None. It is used by the default Zarr V2 (de)serialization below.
+    object_codec_id: ClassVar[str | None] = None
+
+    @classmethod
+    def _zarr_v3_names(cls) -> tuple[str, ...]:
+        """All Zarr V3 names accepted for this data type: the canonical name plus any aliases."""
+        return (cls._zarr_v3_name, *cls._aliases)
+
+    @classmethod
+    def _check_zarr_v3_name(cls, name: object) -> bool:
+        """Whether ``name`` is this data type's canonical Zarr V3 name or one of its aliases."""
+        return name in cls._zarr_v3_names()
 
     @classmethod
     def _check_native_dtype(cls: type[Self], dtype: TBaseDType) -> TypeGuard[DType]:
@@ -124,14 +153,38 @@ class ZDType[DType: TBaseDType, Scalar: TBaseScalar](ABC):
         raise NotImplementedError  # pragma: no cover
 
     @classmethod
-    @abstractmethod
     def _from_json_v2(cls: type[Self], data: DTypeJSON) -> Self:
-        raise NotImplementedError  # pragma: no cover
+        """
+        Construct an instance from the Zarr V2 JSON form of this data type.
+
+        The default implementation handles parameter-free data types whose Zarr V2 ``name`` equals
+        their Zarr V3 name (the common case for custom data types). Data types that are
+        parametrized, or that use a NumPy type string as their Zarr V2 name, should override this.
+        """
+        if (
+            check_dtype_spec_v2(data)
+            and data["name"] == cls._zarr_v3_name
+            and data["object_codec_id"] == cls.object_codec_id
+        ):
+            return cls()
+        raise DataTypeValidationError(
+            f"Invalid Zarr V2 JSON representation of {cls.__name__}: {data!r}"
+        )
 
     @classmethod
-    @abstractmethod
     def _from_json_v3(cls: type[Self], data: DTypeJSON) -> Self:
-        raise NotImplementedError  # pragma: no cover
+        """
+        Construct an instance from the Zarr V3 JSON form of this data type.
+
+        The default implementation handles parameter-free data types, whose Zarr V3 form is just
+        the data type name (or one of its aliases). Data types with a ``configuration`` object
+        should override this.
+        """
+        if cls._check_zarr_v3_name(data):
+            return cls()
+        raise DataTypeValidationError(
+            f"Invalid Zarr V3 JSON representation of {cls.__name__}: {data!r}"
+        )
 
     @classmethod
     def from_json(cls: type[Self], data: DTypeJSON, *, zarr_format: ZarrFormat) -> Self:
@@ -163,10 +216,14 @@ class ZDType[DType: TBaseDType, Scalar: TBaseScalar](ABC):
     @overload
     def to_json(self, zarr_format: Literal[3]) -> DTypeSpec_V3: ...
 
-    @abstractmethod
     def to_json(self, zarr_format: ZarrFormat) -> DTypeSpec_V2 | DTypeSpec_V3:
         """
         Serialize this ZDType to JSON.
+
+        The default implementation handles parameter-free data types: in Zarr V3 the representation
+        is just the data type name, and in Zarr V2 it is that name plus an optional object codec id.
+        Data types with a ``configuration`` (Zarr V3), or that use a NumPy type string as their
+        Zarr V2 name, should override this.
 
         Parameters
         ----------
@@ -178,7 +235,23 @@ class ZDType[DType: TBaseDType, Scalar: TBaseScalar](ABC):
         DTypeJSON_V2 | DTypeJSON_V3
             The JSON-serializable representation of the wrapped data type
         """
-        raise NotImplementedError  # pragma: no cover
+        if zarr_format == 2:
+            return self._to_json_v2()
+        if zarr_format == 3:
+            return self._to_json_v3()
+        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
+
+    def _to_json_v2(self) -> DTypeSpec_V2:
+        """
+        Serialize this ZDType to its Zarr V2 JSON form. See ``to_json`` for the default behavior.
+        """
+        return {"name": self._zarr_v3_name, "object_codec_id": self.object_codec_id}
+
+    def _to_json_v3(self) -> DTypeSpec_V3:
+        """
+        Serialize this ZDType to its Zarr V3 JSON form. See ``to_json`` for the default behavior.
+        """
+        return self._zarr_v3_name
 
     @abstractmethod
     def _check_scalar(self, data: object) -> bool:

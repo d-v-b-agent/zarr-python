@@ -7,20 +7,17 @@ from typing import (
     Literal,
     Self,
     TypeGuard,
-    overload,
 )
 
 import numpy as np
 
 from zarr.core.dtype.common import (
-    DTypeConfig_V2,
-    DTypeJSON,
     HasEndianness,
     HasItemSize,
-    check_dtype_spec_v2,
 )
 from zarr.core.dtype.npy.common import (
     ComplexLike,
+    NumpyNativeDTypeV2,
     check_json_complex_float_v2,
     check_json_complex_float_v3,
     complex_float_from_json_v2,
@@ -30,24 +27,21 @@ from zarr.core.dtype.npy.common import (
     endianness_to_numpy_str,
     get_endianness_from_numpy_dtype,
 )
-from zarr.core.dtype.wrapper import TBaseDType, ZDType
 from zarr.errors import DataTypeValidationError
 
 if TYPE_CHECKING:
     from zarr.core.common import JSON, ZarrFormat
+    from zarr.core.dtype.wrapper import TBaseDType
 
 
 @dataclass(frozen=True)
 class BaseComplex[
     DType: np.dtypes.Complex64DType | np.dtypes.Complex128DType,
     Scalar: np.complex64 | np.complex128,
-](ZDType[DType, Scalar], HasEndianness, HasItemSize):
+](NumpyNativeDTypeV2[DType, Scalar], HasEndianness, HasItemSize):
     """
     A base class for Zarr data types that wrap NumPy complex float data types.
     """
-
-    # This attribute holds the possible zarr v2 JSON names for the data type
-    _zarr_v2_names: ClassVar[tuple[str, ...]]
 
     @classmethod
     def from_native_dtype(cls, dtype: TBaseDType) -> Self:
@@ -87,138 +81,6 @@ class BaseComplex[
 
         byte_order = endianness_to_numpy_str(self.endianness)
         return self.dtype_cls().newbyteorder(byte_order)  # type: ignore[no-any-return,call-overload]
-
-    @classmethod
-    def _check_json_v2(cls, data: DTypeJSON) -> TypeGuard[DTypeConfig_V2[str, None]]:
-        """
-        Check that the input is a valid JSON representation of this data type.
-
-        The input data must be a mapping that contains a "name" key that is one of
-        the strings from cls._zarr_v2_names and an "object_codec_id" key that is None.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to check.
-
-        Returns
-        -------
-        bool
-            True if the input is a valid JSON representation, False otherwise.
-        """
-        return (
-            check_dtype_spec_v2(data)
-            and data["name"] in cls._zarr_v2_names
-            and data["object_codec_id"] is None
-        )
-
-    @classmethod
-    def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[str]:
-        """
-        Check that the input is a valid JSON representation of this data type in Zarr V3.
-
-        This method verifies that the provided data matches the expected Zarr V3
-        representation, which is the string specified by the class-level attribute _zarr_v3_name.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to check.
-
-        Returns
-        -------
-        TypeGuard[str]
-            True if the input is a valid representation of this class in Zarr V3, False otherwise.
-        """
-
-        return data == cls._zarr_v3_name
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this class from Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this class.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-        if cls._check_json_v2(data):
-            # Going via numpy ensures that we get the endianness correct without
-            # annoying string parsing.
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected one of the strings {cls._zarr_v2_names}."
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this class from Zarr V3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected {cls._zarr_v3_name}."
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[str, None]: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> str: ...
-
-    def to_json(self, zarr_format: ZarrFormat) -> DTypeConfig_V2[str, None] | str:
-        """
-        Serialize this object to a JSON-serializable representation.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version. Supported values are 2 and 3.
-
-        Returns
-        -------
-        DTypeConfig_V2[str, None] | str
-            If ``zarr_format`` is 2, a dictionary with ``"name"`` and ``"object_codec_id"`` keys is
-            returned.
-            If ``zarr_format`` is 3, a string representation of the complex data type is returned.
-
-        Raises
-        ------
-        ValueError
-            If `zarr_format` is not 2 or 3.
-        """
-
-        if zarr_format == 2:
-            return {"name": self.to_native_dtype().str, "object_codec_id": None}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
 
     def _check_scalar(self, data: object) -> TypeGuard[ComplexLike]:
         """
@@ -363,13 +225,10 @@ class Complex64(BaseComplex[np.dtypes.Complex64DType, np.complex64]):
         The numpy dtype class for this data type.
     _zarr_v3_name : ClassVar[Literal["complex64"]]
         The name of this data type in Zarr V3.
-    _zarr_v2_names : ClassVar[tuple[Literal[">c8"], Literal["<c8"]]]
-        The names of this data type in Zarr V2.
     """
 
     dtype_cls = np.dtypes.Complex64DType
     _zarr_v3_name: ClassVar[Literal["complex64"]] = "complex64"
-    _zarr_v2_names: ClassVar[tuple[Literal[">c8"], Literal["<c8"]]] = (">c8", "<c8")
 
     @property
     def item_size(self) -> int:
@@ -398,13 +257,10 @@ class Complex128(BaseComplex[np.dtypes.Complex128DType, np.complex128], HasEndia
         The numpy dtype class for this data type.
     _zarr_v3_name : ClassVar[Literal["complex128"]]
         The name of this data type in Zarr V3.
-    _zarr_v2_names : ClassVar[tuple[Literal[">c16"], Literal["<c16"]]]
-        The names of this data type in Zarr V2.
     """
 
     dtype_cls = np.dtypes.Complex128DType
     _zarr_v3_name: ClassVar[Literal["complex128"]] = "complex128"
-    _zarr_v2_names: ClassVar[tuple[Literal[">c16"], Literal["<c16"]]] = (">c16", "<c16")
 
     @property
     def item_size(self) -> int:

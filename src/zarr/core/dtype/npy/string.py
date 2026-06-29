@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -10,7 +9,6 @@ from typing import (
     Self,
     TypedDict,
     TypeGuard,
-    overload,
     runtime_checkable,
 )
 
@@ -24,14 +22,14 @@ from zarr.core.dtype.common import (
     HasItemSize,
     HasLength,
     HasObjectCodec,
-    check_dtype_spec_v2,
 )
 from zarr.core.dtype.npy.common import (
+    NumpyNativeDTypeV2,
+    ObjectCodecDTypeV2,
     check_json_str,
     endianness_to_numpy_str,
     get_endianness_from_numpy_dtype,
 )
-from zarr.core.dtype.wrapper import ZDType
 from zarr.errors import DataTypeValidationError
 
 if TYPE_CHECKING:
@@ -104,7 +102,7 @@ class FixedLengthUTF32JSON_V3(NamedConfig[Literal["fixed_length_utf32"], LengthB
 
 @dataclass(frozen=True, kw_only=True)
 class FixedLengthUTF32(
-    ZDType[np.dtypes.StrDType[int], np.str_], HasEndianness, HasLength, HasItemSize
+    NumpyNativeDTypeV2[np.dtypes.StrDType[int], np.str_], HasEndianness, HasLength, HasItemSize
 ):
     """
     A Zarr data type for arrays containing fixed-length UTF-32 strings.
@@ -176,28 +174,6 @@ class FixedLengthUTF32(
         return self.dtype_cls(self.length).newbyteorder(byte_order)  # type: ignore[return-value]
 
     @classmethod
-    def _check_json_v2(cls, data: DTypeJSON) -> TypeGuard[FixedLengthUTF32JSON_V2]:
-        """
-        Check that the input is a valid JSON representation of a NumPy U dtype.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        TypeGuard[FixedLengthUTF32JSON_V2]
-            Whether the input is a valid JSON representation of a NumPy U dtype.
-        """
-        return (
-            check_dtype_spec_v2(data)
-            and isinstance(data["name"], str)
-            and re.match(r"^[><]U\d+$", data["name"]) is not None
-            and data["object_codec_id"] is None
-        )
-
-    @classmethod
     def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[FixedLengthUTF32JSON_V3]:
         """
         Check that the input is a valid JSON representation of this class in Zarr V3.
@@ -215,66 +191,18 @@ class FixedLengthUTF32(
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] == cls._zarr_v3_name
+            and cls._check_zarr_v3_name(data["name"])
             and "configuration" in data
             and isinstance(data["configuration"], dict)
             and set(data["configuration"].keys()) == {"length_bytes"}
             and isinstance(data["configuration"]["length_bytes"], int)
         )
 
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[str, None]: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> FixedLengthUTF32JSON_V3: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[str, None] | FixedLengthUTF32JSON_V3:
-        """
-        Convert the FixedLengthUTF32 instance to a JSON representation.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format to use.
-
-        Returns
-        -------
-        DTypeConfig_V2[str, None] | FixedLengthUTF32JSON_V3
-            The JSON representation of the data type.
-        """
-        if zarr_format == 2:
-            return {"name": self.to_native_dtype().str, "object_codec_id": None}
-        elif zarr_format == 3:
-            return {
-                "name": self._zarr_v3_name,
-                "configuration": {"length_bytes": self.length * self.code_point_bytes},
-            }
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create a FixedLengthUTF32 from a JSON representation of a NumPy U dtype.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-        """
-        if cls._check_json_v2(data):
-            # Construct the NumPy dtype instead of string parsing.
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        raise DataTypeValidationError(
-            f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected a string representation of a NumPy U dtype."
-        )
+    def _to_json_v3(self) -> FixedLengthUTF32JSON_V3:
+        return {
+            "name": self._zarr_v3_name,
+            "configuration": {"length_bytes": self.length * self.code_point_bytes},
+        }
 
     @classmethod
     def _from_json_v3(cls, data: DTypeJSON) -> Self:
@@ -450,7 +378,7 @@ class VariableLengthUTF8JSON_V2(DTypeConfig_V2[Literal["|O"], Literal["vlen-utf8
 
 
 @dataclass(frozen=True, kw_only=True)
-class VariableLengthUTF8(ZDType[np.dtypes.StringDType, str], HasObjectCodec):  # type: ignore[type-var]
+class VariableLengthUTF8(ObjectCodecDTypeV2[np.dtypes.StringDType, str], HasObjectCodec):  # type: ignore[type-var]
     """
     A Zarr data type for arrays containing variable-length UTF-8 strings.
 
@@ -475,6 +403,7 @@ class VariableLengthUTF8(ZDType[np.dtypes.StringDType, str], HasObjectCodec):  #
 
     dtype_cls = np.dtypes.StringDType  # type: ignore[assignment]
     _zarr_v3_name: ClassVar[Literal["string"]] = "string"
+    _aliases: ClassVar[tuple[str, ...]] = ("str",)
     object_codec_id: ClassVar[Literal["vlen-utf8"]] = "vlen-utf8"
 
     @classmethod
@@ -524,118 +453,6 @@ class VariableLengthUTF8(ZDType[np.dtypes.StringDType, str], HasObjectCodec):  #
             The NumPy string dtype.
         """
         return self.dtype_cls()
-
-    @classmethod
-    def _check_json_v2(
-        cls,
-        data: DTypeJSON,
-    ) -> TypeGuard[VariableLengthUTF8JSON_V2]:
-        """
-        "Check if the input is a valid JSON representation of a variable-length UTF-8 string dtype
-        for Zarr v2."
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to check.
-
-        Returns
-        -------
-        ``TypeGuard[VariableLengthUTF8JSON_V2]``
-            Whether the input is a valid JSON representation of a NumPy "object" data type, and that the
-            object codec id is appropriate for variable-length UTF-8 strings.
-        """
-        return (
-            check_dtype_spec_v2(data)
-            and data["name"] == "|O"
-            and data["object_codec_id"] == cls.object_codec_id
-        )
-
-    @classmethod
-    def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[Literal["variable_length_utf8"]]:
-        """
-        Check that the input is a valid JSON representation of this class in Zarr V3.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to check.
-
-        Returns
-        -------
-        TypeGuard[Literal["variable_length_utf8"]]
-            Whether the input is a valid JSON representation of a variable length UTF-8 string
-            data type.
-        """
-        return data == cls._zarr_v3_name
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this class from a JSON representation of a NumPy "object" dtype.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to create an instance from.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-        """
-        if cls._check_json_v2(data):
-            return cls()
-        msg = (
-            f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string '|O'"
-        )
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this class from a JSON representation of a variable length UTF-8
-        string data type.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to create an instance from.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected {cls._zarr_v3_name}."
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> VariableLengthUTF8JSON_V2: ...
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["string"]: ...
-
-    def to_json(self, zarr_format: ZarrFormat) -> VariableLengthUTF8JSON_V2 | Literal["string"]:
-        """
-        Convert this data type to a JSON representation.
-
-        Parameters
-        ----------
-        zarr_format : int
-            The zarr format to use for the JSON representation.
-
-        Returns
-        -------
-        ``VariableLengthUTF8JSON_V2 | Literal["string"]``
-            The JSON representation of this data type.
-        """
-        if zarr_format == 2:
-            return {"name": "|O", "object_codec_id": self.object_codec_id}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
 
     def default_scalar(self) -> str:
         """

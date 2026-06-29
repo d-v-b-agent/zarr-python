@@ -11,7 +11,6 @@ from typing import (
     TypeGuard,
     cast,
     get_args,
-    overload,
 )
 
 import numpy as np
@@ -23,20 +22,19 @@ from zarr.core.dtype.common import (
     DTypeJSON,
     HasEndianness,
     HasItemSize,
-    check_dtype_spec_v2,
 )
 from zarr.core.dtype.npy.common import (
-    DATETIME_UNIT,
     DateTimeUnit,
+    NumpyNativeDTypeV2,
     check_json_int,
     endianness_to_numpy_str,
     get_endianness_from_numpy_dtype,
 )
-from zarr.core.dtype.wrapper import TBaseDType, ZDType
 from zarr.errors import DataTypeValidationError
 
 if TYPE_CHECKING:
     from zarr.core.common import JSON, ZarrFormat
+    from zarr.core.dtype.wrapper import TBaseDType
 
 TimeDeltaLike = str | int | bytes | np.timedelta64 | timedelta | None
 DateTimeLike = str | int | bytes | np.datetime64 | datetime | None
@@ -209,7 +207,7 @@ class DateTime64JSON_V2(DTypeConfig_V2[str, None]):
 class TimeDTypeBase[
     DType: np.dtypes.TimeDelta64DType | np.dtypes.DateTime64DType,
     Scalar: np.timedelta64 | np.datetime64,
-](ZDType[DType, Scalar], HasEndianness, HasItemSize):
+](NumpyNativeDTypeV2[DType, Scalar], HasEndianness, HasItemSize):
     """
     A base class for data types that represent time via the NumPy TimeDelta64 and DateTime64 data
     types.
@@ -348,42 +346,7 @@ class TimeDelta64(TimeDTypeBase[np.dtypes.TimeDelta64DType, np.timedelta64], Has
     unit: DateTimeUnit = "generic"
     scale_factor: int = 1
     _zarr_v3_name: ClassVar[Literal["numpy.timedelta64"]] = "numpy.timedelta64"
-    _zarr_v2_names: ClassVar[tuple[Literal[">m8"], Literal["<m8"]]] = (">m8", "<m8")
     _numpy_name: ClassVar[Literal["timedelta64"]] = "timedelta64"
-
-    @classmethod
-    def _check_json_v2(cls, data: DTypeJSON) -> TypeGuard[TimeDelta64JSON_V2]:
-        """
-        Validate that the provided JSON input accurately represents a NumPy timedelta64 data type,
-        which could be in the form of strings like "<m8" or ">m8[10s]". This method serves as a type
-        guard, helping to refine the type of unknown JSON input by confirming its adherence to the
-        expected format for NumPy timedelta64 data types.
-
-        The JSON input should contain a "name" key with a value that matches the expected string
-        pattern for NumPy timedelta64 data types. The pattern includes an optional unit enclosed
-        within square brackets, following the base type identifier.
-
-        Returns
-        -------
-        bool
-            True if the JSON input is a valid representation of this class,
-            otherwise False.
-        """
-        if not check_dtype_spec_v2(data):
-            return False
-        name = data["name"]
-        # match <m[ns], >m[M], etc
-        # consider making this a standalone function
-        if not isinstance(name, str):
-            return False
-        if not name.startswith(cls._zarr_v2_names):
-            return False
-        if len(name) == 3:
-            # no unit, and
-            # we already checked that this string is either <m8 or >m8
-            return True
-        else:
-            return name[4:-1].endswith(DATETIME_UNIT) and name[-1] == "]"
 
     @classmethod
     def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[DateTime64JSON_V3]:
@@ -399,39 +362,10 @@ class TimeDelta64(TimeDTypeBase[np.dtypes.TimeDelta64DType, np.timedelta64], Has
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] == cls._zarr_v3_name
+            and cls._check_zarr_v3_name(data["name"])
             and isinstance(data["configuration"], dict)
             and set(data["configuration"].keys()) == {"unit", "scale_factor"}
         )
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create a TimeDelta64 from a Zarr V2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        TimeDelta64
-            An instance of TimeDelta64.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-        if cls._check_json_v2(data):
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = (
-            f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected a string "
-            f"representation of an instance of {cls.dtype_cls}"
-        )
-        raise DataTypeValidationError(msg)
 
     @classmethod
     def _from_json_v3(cls, data: DTypeJSON) -> Self:
@@ -467,39 +401,11 @@ class TimeDelta64(TimeDTypeBase[np.dtypes.TimeDelta64DType, np.timedelta64], Has
         )
         raise DataTypeValidationError(msg)
 
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> TimeDelta64JSON_V2: ...
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> TimeDelta64JSON_V3: ...
-
-    def to_json(self, zarr_format: ZarrFormat) -> TimeDelta64JSON_V2 | TimeDelta64JSON_V3:
-        """
-        Serialize this data type to JSON.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version (2 or 3).
-
-        Returns
-        -------
-        TimeDelta64JSON_V2 | TimeDelta64JSON_V3
-            The JSON representation of the data type.
-
-        Raises
-        ------
-        ValueError
-            If the zarr_format is not 2 or 3.
-        """
-        if zarr_format == 2:
-            name = self.to_native_dtype().str
-            return {"name": name, "object_codec_id": None}
-        elif zarr_format == 3:
-            return {
-                "name": self._zarr_v3_name,
-                "configuration": {"unit": self.unit, "scale_factor": self.scale_factor},
-            }
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
+    def _to_json_v3(self) -> TimeDelta64JSON_V3:
+        return {
+            "name": self._zarr_v3_name,
+            "configuration": {"unit": self.unit, "scale_factor": self.scale_factor},
+        }
 
     def _check_scalar(self, data: object) -> TypeGuard[TimeDeltaLike]:
         """
@@ -623,40 +529,9 @@ class DateTime64(TimeDTypeBase[np.dtypes.DateTime64DType, np.datetime64], HasEnd
 
     dtype_cls = np.dtypes.DateTime64DType  # type: ignore[assignment]
     _zarr_v3_name: ClassVar[Literal["numpy.datetime64"]] = "numpy.datetime64"
-    _zarr_v2_names: ClassVar[tuple[Literal[">M8"], Literal["<M8"]]] = (">M8", "<M8")
     _numpy_name: ClassVar[Literal["datetime64"]] = "datetime64"
     unit: DateTimeUnit = "generic"
     scale_factor: int = 1
-
-    @classmethod
-    def _check_json_v2(cls, data: DTypeJSON) -> TypeGuard[DateTime64JSON_V2]:
-        """
-        Check that the input is a valid JSON representation of this data type.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to check.
-
-        Returns
-        -------
-        TypeGuard[DateTime64JSON_V2]
-            True if the input is a valid JSON representation of a NumPy datetime64 data type,
-            otherwise False.
-        """
-        if not check_dtype_spec_v2(data):
-            return False
-        name = data["name"]
-        if not isinstance(name, str):
-            return False
-        if not name.startswith(cls._zarr_v2_names):
-            return False
-        if len(name) == 3:
-            # no unit, and
-            # we already checked that this string is either <M8 or >M8
-            return True
-        else:
-            return name[4:-1].endswith(DATETIME_UNIT) and name[-1] == "]"
 
     @classmethod
     def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[DateTime64JSON_V3]:
@@ -677,44 +552,10 @@ class DateTime64(TimeDTypeBase[np.dtypes.DateTime64DType, np.datetime64], HasEnd
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] == cls._zarr_v3_name
+            and cls._check_zarr_v3_name(data["name"])
             and isinstance(data["configuration"], dict)
             and set(data["configuration"].keys()) == {"unit", "scale_factor"}
         )
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this data type from a Zarr V2-flavored JSON representation.
-
-        This method checks if the provided JSON data is a valid representation of this class.
-        If valid, it creates an instance using the native NumPy dtype. Otherwise, it raises a
-        DataTypeValidationError.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data to parse.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-
-        Raises
-        ------
-        DataTypeValidationError
-            If the input JSON is not a valid representation of this class.
-        """
-
-        if cls._check_json_v2(data):
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = (
-            f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected a string "
-            f"representation of an instance of {cls.dtype_cls}"
-        )
-        raise DataTypeValidationError(msg)
 
     @classmethod
     def _from_json_v3(cls, data: DTypeJSON) -> Self:
@@ -752,39 +593,11 @@ class DateTime64(TimeDTypeBase[np.dtypes.DateTime64DType, np.datetime64], HasEnd
         )
         raise DataTypeValidationError(msg)
 
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DateTime64JSON_V2: ...
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> DateTime64JSON_V3: ...
-
-    def to_json(self, zarr_format: ZarrFormat) -> DateTime64JSON_V2 | DateTime64JSON_V3:
-        """
-        Serialize this data type to JSON.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version (2 or 3).
-
-        Returns
-        -------
-        DateTime64JSON_V2 | DateTime64JSON_V3
-            The JSON representation of the data type.
-
-        Raises
-        ------
-        ValueError
-            If the zarr_format is not 2 or 3.
-        """
-        if zarr_format == 2:
-            name = self.to_native_dtype().str
-            return {"name": name, "object_codec_id": None}
-        elif zarr_format == 3:
-            return {
-                "name": self._zarr_v3_name,
-                "configuration": {"unit": self.unit, "scale_factor": self.scale_factor},
-            }
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
+    def _to_json_v3(self) -> DateTime64JSON_V3:
+        return {
+            "name": self._zarr_v3_name,
+            "configuration": {"unit": self.unit, "scale_factor": self.scale_factor},
+        }
 
     def _check_scalar(self, data: object) -> TypeGuard[DateTimeLike]:
         """

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypeGuard, cast, overload
+from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypeGuard, cast
 
 import numpy as np
 
@@ -264,7 +264,7 @@ class Structured(ZDType[np.dtypes.VoidDType[int], np.void], HasItemSize):
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] == cls._zarr_v3_name
+            and cls._check_zarr_v3_name(data["name"])
             and isinstance(data["configuration"], dict)
             and set(data["configuration"].keys()) == {"fields"}
         )
@@ -309,49 +309,20 @@ class Structured(ZDType[np.dtypes.VoidDType[int], np.void], HasItemSize):
         msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected a JSON object with the key {cls._zarr_v3_name!r}"
         raise DataTypeValidationError(msg)
 
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> StructuredJSON_V2: ...
+    def _to_json_v2(self) -> StructuredJSON_V2:
+        fields = [
+            [f_name, f_dtype.to_json(zarr_format=2)["name"]] for f_name, f_dtype in self.fields
+        ]
+        return {"name": fields, "object_codec_id": None}
 
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> StructuredJSON_V3: ...
-
-    def to_json(self, zarr_format: ZarrFormat) -> StructuredJSON_V2 | StructuredJSON_V3:
-        """
-        Convert the structured data type to a JSON-serializable form.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The Zarr format version. Accepted values are 2 and 3.
-
-        Returns
-        -------
-        StructuredJSON_V2 | StructuredJSON_V3
-            The JSON representation of the structured data type.
-
-        Raises
-        ------
-        ValueError
-            If the zarr_format is not 2 or 3.
-        """
-        if zarr_format == 2:
-            fields = [
-                [f_name, f_dtype.to_json(zarr_format=zarr_format)["name"]]
-                for f_name, f_dtype in self.fields
-            ]
-            return {"name": fields, "object_codec_id": None}
-        elif zarr_format == 3:
-            v3_unstable_dtype_warning(self)
-            fields = [
-                [f_name, f_dtype.to_json(zarr_format=zarr_format)]  # type: ignore[list-item]
-                for f_name, f_dtype in self.fields
-            ]
-            base_dict = {
-                "name": self._zarr_v3_name,
-                "configuration": {"fields": fields},
-            }
-            return cast("StructuredJSON_V3", base_dict)
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
+    def _to_json_v3(self) -> StructuredJSON_V3:
+        v3_unstable_dtype_warning(self)
+        fields = [[f_name, f_dtype.to_json(zarr_format=3)] for f_name, f_dtype in self.fields]
+        base_dict = {
+            "name": self._zarr_v3_name,
+            "configuration": {"fields": fields},
+        }
+        return cast("StructuredJSON_V3", base_dict)
 
     def _check_scalar(self, data: object) -> TypeGuard[StructuredScalarLike]:
         # TODO: implement something more precise here!
@@ -544,13 +515,16 @@ class Struct(Structured):
     """
 
     _zarr_v3_name: ClassVar[Literal["struct"]] = "struct"  # type: ignore[assignment]
+    # "structured" is the legacy name for this data type; it is accepted on input but "struct"
+    # is always written out.
+    _aliases: ClassVar[tuple[str, ...]] = ("structured",)
 
     @classmethod
     def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[StructJSON_V3]:  # type: ignore[override]
         return (
             isinstance(data, dict)
             and set(data.keys()) == {"name", "configuration"}
-            and data["name"] in ("struct", "structured")
+            and cls._check_zarr_v3_name(data["name"])
             and isinstance(data["configuration"], dict)
             and set(data["configuration"].keys()) == {"fields"}
         )
@@ -575,30 +549,22 @@ class Struct(Structured):
         msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected a JSON object with the key {cls._zarr_v3_name!r}"
         raise DataTypeValidationError(msg)
 
-    @overload  # type: ignore[override]
-    def to_json(self, zarr_format: Literal[2]) -> StructuredJSON_V2: ...
+    def _to_json_v2(self) -> StructuredJSON_V2:
+        fields_v2 = [
+            [f_name, f_dtype.to_json(zarr_format=2)["name"]] for f_name, f_dtype in self.fields
+        ]
+        return {"name": fields_v2, "object_codec_id": None}
 
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> StructJSON_V3: ...
-
-    def to_json(self, zarr_format: ZarrFormat) -> StructuredJSON_V2 | StructJSON_V3:
-        if zarr_format == 2:
-            fields_v2 = [
-                [f_name, f_dtype.to_json(zarr_format=zarr_format)["name"]]
-                for f_name, f_dtype in self.fields
-            ]
-            return {"name": fields_v2, "object_codec_id": None}
-        elif zarr_format == 3:
-            v3_unstable_dtype_warning(self)
-            fields_v3 = [
-                {"name": f_name, "data_type": f_dtype.to_json(zarr_format=zarr_format)}
-                for f_name, f_dtype in self.fields
-            ]
-            return cast(
-                "StructJSON_V3",
-                {"name": self._zarr_v3_name, "configuration": {"fields": fields_v3}},
-            )
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
+    def _to_json_v3(self) -> StructJSON_V3:  # type: ignore[override]
+        v3_unstable_dtype_warning(self)
+        fields_v3 = [
+            {"name": f_name, "data_type": f_dtype.to_json(zarr_format=3)}
+            for f_name, f_dtype in self.fields
+        ]
+        return cast(
+            "StructJSON_V3",
+            {"name": self._zarr_v3_name, "configuration": {"fields": fields_v3}},
+        )
 
     def from_json_scalar(self, data: JSON, *, zarr_format: ZarrFormat) -> np.void:
         """

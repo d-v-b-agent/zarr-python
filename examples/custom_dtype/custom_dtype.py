@@ -15,16 +15,16 @@ Demonstrate how to extend Zarr Python by defining a new data type
 import json
 import sys
 from pathlib import Path
-from typing import ClassVar, Literal, Self, TypeGuard, overload
+from typing import ClassVar, Literal, Self, TypeGuard
 
 import ml_dtypes  # necessary to add extra dtypes to NumPy
 import numpy as np
 import pytest
 
 import zarr
-from zarr.dtype import ZDType, check_dtype_spec_v2, data_type_registry
+from zarr.dtype import ZDType, register_data_type
 from zarr.errors import DataTypeValidationError
-from zarr.types import JSON, DTypeConfig_V2, DTypeJSON, ZarrFormat
+from zarr.types import JSON, ZarrFormat
 
 # This is the int2 array data type
 int2_dtype_cls = type(np.dtype("int2"))
@@ -39,11 +39,11 @@ class Int2(ZDType[int2_dtype_cls, int2_scalar_cls]):
     NumPy array of type int2) and the int2 scalar type (the ``dtype`` of the scalar value inside an int2 array).
     """
 
-    # This field is as the key for the data type in the internal data type registry, and also
-    # as the identifier for the data type when serializaing the data type to disk for zarr v3
+    # This is the key for the data type in the internal data type registry, and also the identifier
+    # for the data type when serializing it to disk. For a parameter-free data type like this one,
+    # ZDType uses it as the entire Zarr V3 representation and as the Zarr V2 ``name`` -- so we don't
+    # need to write any JSON (de)serialization for the data type itself; the base class handles it.
     _zarr_v3_name: ClassVar[Literal["int2"]] = "int2"
-    # this field will be used internally
-    _zarr_v2_name: ClassVar[Literal["int2"]] = "int2"
 
     # we bind a class variable to the native data type class so we can create instances of it
     dtype_cls = int2_dtype_cls
@@ -60,89 +60,6 @@ class Int2(ZDType[int2_dtype_cls, int2_scalar_cls]):
     def to_native_dtype(self: Self) -> int2_dtype_cls:
         """Create an int2 dtype instance from this ZDType"""
         return self.dtype_cls()
-
-    @classmethod
-    def _check_json_v2(cls, data: DTypeJSON) -> TypeGuard[DTypeConfig_V2[Literal["|b1"], None]]:
-        """
-        Type check for Zarr v2-flavored JSON.
-
-        This will check that the input is a dict like this:
-        .. code-block:: json
-
-        {
-            "name": "int2",
-            "object_codec_id": None
-        }
-
-        Note that this representation differs from the ``dtype`` field looks like in zarr v2 metadata.
-        Specifically, whatever goes into the ``dtype`` field in metadata is assigned to the ``name`` field here.
-
-        See the Zarr docs for more information about the JSON encoding for data types.
-        """
-        return (
-            check_dtype_spec_v2(data) and data["name"] == "int2" and data["object_codec_id"] is None
-        )
-
-    @classmethod
-    def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[Literal["int2"]]:
-        """
-        Type check for Zarr V3-flavored JSON.
-
-        Checks that the input is the string "int2".
-        """
-        return data == cls._zarr_v3_name
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this ZDType from Zarr V3-flavored JSON.
-        """
-        if cls._check_json_v2(data):
-            return cls()
-        #  This first does a type check on the input, and if that passes we create an instance of the ZDType.
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v2_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls: type[Self], data: DTypeJSON) -> Self:
-        """
-        Create an instance of this ZDType from Zarr V3-flavored JSON.
-
-        This first does a type check on the input, and if that passes we create an instance of the ZDType.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected the string {cls._zarr_v3_name!r}"
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[Literal["int2"], None]: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> Literal["int2"]: ...
-
-    def to_json(
-        self, zarr_format: ZarrFormat
-    ) -> DTypeConfig_V2[Literal["int2"], None] | Literal["int2"]:
-        """
-        Serialize this ZDType to v2- or v3-flavored JSON
-
-        If the zarr_format is 2, then return a dict like this:
-        .. code-block:: json
-
-        {
-            "name": "int2",
-            "object_codec_id": None
-        }
-
-        If the zarr_format is 3, then return the string "int2"
-
-        """
-        if zarr_format == 2:
-            return {"name": "int2", "object_codec_id": None}
-        if zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
 
     def _check_scalar(self, data: object) -> TypeGuard[int | ml_dtypes.int2]:
         """
@@ -209,7 +126,7 @@ class Int2(ZDType[int2_dtype_cls, int2_scalar_cls]):
 
 
 # after defining dtype class, it must be registered with the data type registry so zarr can use it
-data_type_registry.register(Int2._zarr_v3_name, Int2)
+register_data_type(Int2)
 
 
 # this parametrized function will create arrays in zarr v2 and v3 using our new data type

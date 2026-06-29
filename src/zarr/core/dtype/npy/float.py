@@ -1,19 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypeGuard, overload
+from typing import TYPE_CHECKING, Self, TypeGuard
 
 import numpy as np
 
 from zarr.core.dtype.common import (
-    DTypeConfig_V2,
-    DTypeJSON,
     HasEndianness,
     HasItemSize,
-    check_dtype_spec_v2,
 )
 from zarr.core.dtype.npy.common import (
     FloatLike,
+    NumpyNativeDTypeV2,
     check_json_float_v2,
     check_json_float_v3,
     check_json_floatish_str,
@@ -24,24 +22,21 @@ from zarr.core.dtype.npy.common import (
     float_to_json_v3,
     get_endianness_from_numpy_dtype,
 )
-from zarr.core.dtype.wrapper import TBaseDType, ZDType
 from zarr.errors import DataTypeValidationError
 
 if TYPE_CHECKING:
     from zarr.core.common import JSON, ZarrFormat
+    from zarr.core.dtype.wrapper import TBaseDType
 
 
 @dataclass(frozen=True)
 class BaseFloat[
     DType: np.dtypes.Float16DType | np.dtypes.Float32DType | np.dtypes.Float64DType,
     Scalar: np.float16 | np.float32 | np.float64,
-](ZDType[DType, Scalar], HasEndianness, HasItemSize):
+](NumpyNativeDTypeV2[DType, Scalar], HasEndianness, HasItemSize):
     """
     A base class for Zarr data types that wrap NumPy float data types.
     """
-
-    # This attribute holds the possible zarr v2 JSON names for the data type
-    _zarr_v2_names: ClassVar[tuple[str, ...]]
 
     @classmethod
     def from_native_dtype(cls, dtype: TBaseDType) -> Self:
@@ -75,118 +70,6 @@ class BaseFloat[
         """
         byte_order = endianness_to_numpy_str(self.endianness)
         return self.dtype_cls().newbyteorder(byte_order)  # type: ignore[no-any-return,call-overload]
-
-    @classmethod
-    def _check_json_v2(cls, data: DTypeJSON) -> TypeGuard[DTypeConfig_V2[str, None]]:
-        """
-        Check that the input is a valid JSON representation of this data type.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        TypeGuard[DTypeConfig_V2[str, None]]
-            True if the input is a valid JSON representation of this data type, False otherwise.
-        """
-        return (
-            check_dtype_spec_v2(data)
-            and data["name"] in cls._zarr_v2_names
-            and data["object_codec_id"] is None
-        )
-
-    @classmethod
-    def _check_json_v3(cls, data: DTypeJSON) -> TypeGuard[str]:
-        """
-        Check that the input is a valid JSON representation of this class in Zarr V3.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        TypeGuard[str]
-            True if the input is a valid JSON representation of this class, False otherwise.
-        """
-        return data == cls._zarr_v3_name
-
-    @classmethod
-    def _from_json_v2(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this ZDType from Zarr v2-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-        """
-        if cls._check_json_v2(data):
-            # Going via NumPy ensures that we get the endianness correct without
-            # annoying string parsing.
-            name = data["name"]
-            return cls.from_native_dtype(np.dtype(name))
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected one of the strings {cls._zarr_v2_names}."
-        raise DataTypeValidationError(msg)
-
-    @classmethod
-    def _from_json_v3(cls, data: DTypeJSON) -> Self:
-        """
-        Create an instance of this ZDType from Zarr v3-flavored JSON.
-
-        Parameters
-        ----------
-        data : DTypeJSON
-            The JSON data.
-
-        Returns
-        -------
-        Self
-            An instance of this data type.
-        """
-        if cls._check_json_v3(data):
-            return cls()
-        msg = f"Invalid JSON representation of {cls.__name__}. Got {data!r}, expected {cls._zarr_v3_name}."
-        raise DataTypeValidationError(msg)
-
-    @overload
-    def to_json(self, zarr_format: Literal[2]) -> DTypeConfig_V2[str, None]: ...
-
-    @overload
-    def to_json(self, zarr_format: Literal[3]) -> str: ...
-
-    def to_json(self, zarr_format: ZarrFormat) -> DTypeConfig_V2[str, None] | str:
-        """
-        Convert the wrapped data type to a JSON-serializable form.
-
-        Parameters
-        ----------
-        zarr_format : ZarrFormat
-            The zarr format version.
-
-        Returns
-        -------
-        DTypeConfig_V2[str, None] or str
-            The JSON-serializable representation of the wrapped data type.
-
-        Raises
-        ------
-        ValueError
-            If zarr_format is not 2 or 3.
-        """
-        if zarr_format == 2:
-            return {"name": self.to_native_dtype().str, "object_codec_id": None}
-        elif zarr_format == 3:
-            return self._zarr_v3_name
-        raise ValueError(f"zarr_format must be 2 or 3, got {zarr_format}")  # pragma: no cover
 
     def _check_scalar(self, data: object) -> TypeGuard[FloatLike]:
         """
@@ -347,7 +230,6 @@ class Float16(BaseFloat[np.dtypes.Float16DType, np.float16]):
 
     dtype_cls = np.dtypes.Float16DType
     _zarr_v3_name = "float16"
-    _zarr_v2_names: ClassVar[tuple[Literal[">f2"], Literal["<f2"]]] = (">f2", "<f2")
 
     @property
     def item_size(self) -> int:
@@ -384,7 +266,6 @@ class Float32(BaseFloat[np.dtypes.Float32DType, np.float32]):
 
     dtype_cls = np.dtypes.Float32DType
     _zarr_v3_name = "float32"
-    _zarr_v2_names: ClassVar[tuple[Literal[">f4"], Literal["<f4"]]] = (">f4", "<f4")
 
     @property
     def item_size(self) -> int:
@@ -421,7 +302,6 @@ class Float64(BaseFloat[np.dtypes.Float64DType, np.float64]):
 
     dtype_cls = np.dtypes.Float64DType
     _zarr_v3_name = "float64"
-    _zarr_v2_names: ClassVar[tuple[Literal[">f8"], Literal["<f8"]]] = (">f8", "<f8")
 
     @property
     def item_size(self) -> int:

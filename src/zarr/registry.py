@@ -6,7 +6,6 @@ from importlib.metadata import entry_points as get_entry_points
 from typing import TYPE_CHECKING, Any
 
 from zarr.core.config import BadConfigError, config
-from zarr.core.dtype import data_type_registry
 from zarr.errors import ZarrUserWarning
 
 if TYPE_CHECKING:
@@ -98,8 +97,8 @@ def _collect_entrypoints() -> list[Registry[Any]]:
     _ndbuffer_registry.lazy_load_list.extend(entry_points.select(group="zarr.ndbuffer"))
     _ndbuffer_registry.lazy_load_list.extend(entry_points.select(group="zarr", name="ndbuffer"))
 
-    data_type_registry._lazy_load_list.extend(entry_points.select(group="zarr.data_type"))
-    data_type_registry._lazy_load_list.extend(entry_points.select(group="zarr", name="data_type"))
+    # Data types are loaded eagerly from entry points at import time of zarr.core.dtype
+    # (see load_data_type_entrypoints), so there is nothing to collect here.
 
     _chunk_key_encoding_registry.lazy_load_list.extend(
         entry_points.select(group="zarr.chunk_key_encoding")
